@@ -1,9 +1,9 @@
--- LEICA  /  MOON SCOUT 1.7     Dùng riêng trên máy dò ở Third Sea.
+-- LEICA  /  MOON SCOUT 1.9     Dùng riêng trên máy dò ở Third Sea.
 -- Đặt một bản trong Auto Execute. File tự chờ game tải xong ở mỗi lần vào server.
 -- Chỉ lưu URL webhook trên máy riêng. Tuyệt đối không đăng bản đã điền URL lên GitHub.
 local Settings = {
     WebhookUrl = "https://discord.com/api/webhooks/1583121862832160959/2zOiKK79PmcnPb9UccI5B9OwR7RFjXihtycMUDKDhEKLRhBvbP3haWWZuvSXrEGOkAZ-", -- Riêng tư. Không chia sẻ file này.
-    ScanSeconds = 12,      -- Chờ server tải và xác nhận pha trăng trước khi chuyển.
+    ScanSeconds = 8,       -- Thời gian dò tối thiểu sau khi tải xong, tính trong khoảng nghỉ giữa 2 lượt.
     HopTimeout = 12,       -- Thời gian chờ tín hiệu đầu tiên. Khi đã có tín hiệu, chờ lâu hơn.
     HoldSeconds = 8,      -- Sau khi báo thành công, chờ tổ đội vào rồi mới tìm tiếp.
     TargetPlayers = {9, 10, 11}, -- Số người TRƯỚC khi Scout vào. Ưu tiên theo thứ tự trên mỗi trang.
@@ -11,16 +11,18 @@ local Settings = {
     AutoExec = true,       -- Tự bắt đầu dò sau khi tải. false mở Scout ở trạng thái tạm dừng.
     StartDelay = 2,        -- Giây chờ thêm sau khi game, PlayerGui và camera sẵn sàng.
     LowGraphics = true,    -- Giảm đồ họa trên máy dò. Có thể bật/tắt trên thanh trăng.
-    ReduceMap = true,      -- Giảm bóng, hiệu ứng và lớp ảnh trên map.
-    ReduceSkins = true,    -- Giảm texture trang phục, nhân vật và phụ kiện.
-    MinHopSeconds = 22,    -- Khoảng cách tối thiểu giữa hai yêu cầu chuyển server.
-    RestEvery = 12,        -- Sau số lần chuyển thành công này, nghỉ tại chỗ nhưng vẫn dò trăng.
-    RestSeconds = 45,
-    SafeGraphics = true,   -- Giữ đèn và texture lưới 3D. Giới hạn công việc mỗi khung hình.
+    ScanWorld = false,     -- Giữ false trên điện thoại. Chỉ tắt bóng, không duyệt map hay skin.
+    ReduceMap = true,      -- Khi ScanWorld bật, giảm thêm hiệu ứng và lớp ảnh trên map.
+    ReduceSkins = true,    -- Chỉ áp dụng khi ScanWorld bật.
+    SafeGraphics = true,   -- Giữ đèn và texture lưới 3D khi quét.
+    MinHopSeconds = 15,    -- Khoảng cách tối thiểu khi đo được từ 20 FPS trong 2 đợt liên tiếp.
+    SlowHopSeconds = 30,   -- Khi FPS thấp hoặc không đo được. Dưới 12 FPS sẽ tạm dừng hop.
+    RestEvery = 8,         -- Nghỉ sau mỗi 8 lần chuyển thành công, vẫn dò trăng.
+    RestSeconds = 30,
 }
 
 
-local VERSION = "Leica Scout 1.7"
+local VERSION = "Leica Scout 1.9"
 local stage, gui, banner, cleanup = "S01", nil, nil, nil
 local function notify(text)
     pcall(function()
@@ -194,7 +196,9 @@ local function lowGraphics(world, light, heartbeat, button)
         apply(item)
     end
     local function updateButton()
-        if restoring then button.Text = "Đang khôi phục đồ họa…"
+        if Settings.ScanWorld ~= true then
+            button.Text = active and "Giảm bóng  ·  Chạm để khôi phục" or "Đồ họa gốc  ·  Chạm để giảm bóng"
+        elseif restoring then button.Text = "Đang khôi phục đồ họa…"
         elseif active then button.Text = "Đồ họa thấp  ·  Chạm để khôi phục"
         else button.Text = "Đồ họa gốc  ·  Chạm để giảm" end
     end
@@ -255,6 +259,13 @@ local function lowGraphics(world, light, heartbeat, button)
     end
     local function toggle()
         if restoring or suspended then return end
+        if Settings.ScanWorld ~= true then
+            -- Không đăng ký DescendantAdded hay Heartbeat trên đường chạy mặc định.
+            if active then restore(light) else change(light,"GlobalShadows",false) end
+            active = not active
+            updateButton()
+            return
+        end
         if active then
             stop()
             restoring = true
@@ -279,6 +290,10 @@ local function lowGraphics(world, light, heartbeat, button)
     local function release(leaving)
         stop()
         suspended = false
+        if Settings.ScanWorld ~= true then
+            if not leaving then restore(light) end
+            return
+        end
         if leaving then
             -- Roblox đang bỏ DataModel cũ. Không tải lại hàng nghìn texture khi rời.
             saved, lastRestored, modified = {}, nil, 0
@@ -327,12 +342,13 @@ local function run()
     local PLACE = game.PlaceId
     local placeText = string.format("%.0f",PLACE)
     local job = tostring(game.JobId or ""):lower()
-    local scanTime = math.clamp(tonumber(Settings.ScanSeconds) or 12, 8, 300)
+    local scanTime = math.clamp(tonumber(Settings.ScanSeconds) or 8, 8, 300)
     local hopTimeout = math.clamp(tonumber(Settings.HopTimeout) or 12, 8, 45)
     local holdTime = math.clamp(tonumber(Settings.HoldSeconds) or 45, 5, 300)
-    local gap = math.clamp(tonumber(Settings.MinHopSeconds) or 22,15,180)
-    local restEvery = math.clamp(math.floor(tonumber(Settings.RestEvery) or 12),3,100)
-    local restSeconds = math.clamp(tonumber(Settings.RestSeconds) or 45,15,300)
+    local gap = math.clamp(tonumber(Settings.MinHopSeconds) or 15,15,180)
+    local slowGap = math.clamp(tonumber(Settings.SlowHopSeconds) or 30,gap,180)
+    local restEvery = math.clamp(math.floor(tonumber(Settings.RestEvery) or 8),3,100)
+    local restSeconds = math.clamp(tonumber(Settings.RestSeconds) or 30,15,300)
     local priority, targets = {}, {}
     if type(Settings.TargetPlayers) == "table" then
         for _, count in ipairs(Settings.TargetPlayers) do
@@ -464,12 +480,6 @@ local function run()
     local title = label(header,"Leica · Moon Scout",55,8,202,21,bold,15,white)
     local status = label(header,"Khởi động…",55,29,205,18,reg,12,muted)
     local lamp = create("Frame",header,{Position=UDim2.new(1,-23,0,24),Size=box(8,8),BackgroundColor3=violet,BorderSizePixel=0},6)
-    local pulse
-    pcall(function()
-        pulse = Tween:Create(lamp,TweenInfo.new(1.15,Enum.EasingStyle.Sine,Enum.EasingDirection.InOut,-1,true),
-            {BackgroundTransparency=0.64})
-        pulse:Play()
-    end)
     local body = create("Frame",island,{Position=box(0,56),Size=box(352,202),BackgroundTransparency=1})
     local track = create("Frame",body,{Position=box(18,0),Size=box(316,3),BorderSizePixel=0,BackgroundColor3=surface},2)
     local bar = create("Frame",track,{Size=UDim2.fromScale(0,1),BorderSizePixel=0,BackgroundColor3=violet},2)
@@ -517,6 +527,7 @@ local function run()
     -- Lưu tối đa một tập nhỏ các Job ID theo tài khoản. Không lưu webhook.
     local cacheName = "LeicaScout_" .. tostring(me.UserId)
     local cachePath = "Leica/" .. cacheName .. ".json"
+    local transfer, suspendGraphics, lastFrame = false, nil, nil
     local memory = {seen={}, sent={}}
     local pace = {place=PLACE,job=job,hops=0,restUntil=0,lastHop=0,phase="ready"}
     local function loadPace(saved)
@@ -537,7 +548,7 @@ local function run()
             pace.hops=pace.hops+1
             if pace.hops>=restEvery then
                 pace.hops=0
-                pace.restUntil=now+restSeconds
+                pace.restUntil=math.max(pace.restUntil,now+restSeconds)
             end
         elseif p.job==job and (p.phase=="loading" or p.phase=="hop") then
             pace.restUntil=math.max(pace.restUntil,now+gap)
@@ -575,7 +586,7 @@ local function run()
         end
     end
     local function saveCache(phase)
-        if not alive() then return end
+        if transfer or not alive() then return end
         pace.at = os.time()
         pace.phase = phase or pace.phase
         local ok, data = pcall(Http.JSONEncode,Http,{seen=memory.seen, sent=memory.sent, pace=pace,
@@ -668,8 +679,9 @@ local function run()
         end
         local previous = cursor
         cursor = not below and validCursor(nextPage) and nextPage ~= previous and nextPage or nil
-        if alive() and (cursor or previous) then saveCache() end
-        return id, "Chờ server "..targetText, cursor and 8 or 20, used, size
+        -- Khi có đích, hop() sẽ ghi cả con trỏ và trạng thái chuyển trong cùng một lần.
+        if not id and alive() and (cursor or previous) then saveCache() end
+        return id, "Chờ server "..targetText, cursor and 3 or 12, used, size
     end
 
     local started = os.clock()
@@ -679,8 +691,38 @@ local function run()
     local confirmedAt, sendAfter = nil, 0
     local sentHere, sendAttempts, hopFailures, visited = false, 0, 0, 0
     local lastAction, message, hopNote = 0, "", ""
-    local transfer, suspendGraphics, lastFrame = false, nil, nil
-    local stableAfter = 0
+    local stableAfter, trackingFrames = 0, false
+    local windowStart, frames, smoothWindows = nil, 0, 0
+    local lastAttemptAt = started
+    local function nextHopAt()
+        -- Tăng tốc chỉ khi hình ảnh ổn định. Vẫn tôn trọng mọi thời hạn chờ lỗi và giới hạn mạng.
+        local interval = smoothWindows >= 2 and gap or slowGap
+        return math.max(lastAction,stableAfter,lastAttemptAt+interval)
+    end
+    local function onFrame()
+        if transfer or not running then return end
+        local now = os.clock()
+        if not lastFrame or now-lastFrame >= 2 then
+            smoothWindows = 0
+            if lastFrame then
+                stableAfter = now+30
+                pace.fps = 0
+            end
+            windowStart, frames = now, 0
+        else
+            frames = frames+1
+            local elapsed = now-windowStart
+            if elapsed >= 2 then
+                -- Loại sai số số thực khi tốc độ đúng ngưỡng 12 hoặc 20 FPS.
+                local rate = math.floor(100*frames/elapsed+0.5)/100
+                pace.fps = math.floor(rate+0.5)
+                smoothWindows = rate >= 20 and math.min(2,smoothWindows+1) or 0
+                if rate < 12 then stableAfter = now+30 end
+                windowStart, frames = now, 0
+            end
+        end
+        lastFrame = now
+    end
     local function setTransfer(on)
         transfer = on
         if suspendGraphics then pcall(suspendGraphics,on) end
@@ -688,7 +730,7 @@ local function run()
     local function canLeave(now)
         if transfer or not alive() or not game:IsLoaded() then return false end
         if workspace and not workspace.CurrentCamera then return false end
-        if now<stableAfter or (lastFrame and now-lastFrame>3) then return false end
+        if now<stableAfter or (trackingFrames and (not lastFrame or now-lastFrame>=2)) then return false end
         if me.GetAttribute and me:GetAttribute("LoadComplete")==false then return false end
         return true
     end
@@ -700,7 +742,9 @@ local function run()
         loadCache()
         mark(job)
         -- Cache dùng giây Unix nguyên. Cộng 1s cho biên làm tròn giữa hai phiên.
-        lastAction = started + math.max(0,math.max(pace.lastHop+gap+1,pace.restUntil)-os.time())
+        local now = os.time()
+        if pace.lastHop > 0 then lastAttemptAt = os.clock() - math.max(0,now-pace.lastHop-1) end
+        lastAction = os.clock()+math.max(0,pace.restUntil-now)
         if lastAction > due then message = "Nghỉ giữa lượt dò" end
         for _ in pairs(memory.seen) do visited = visited + 1 end
         sentHere = memory.sent[job] ~= nil and os.time()-memory.sent[job] <= 180
@@ -719,14 +763,19 @@ local function run()
         if not paused then after(math.max(5, due-os.clock()),message) end
     end)
     nextBtn.Activated:Connect(function()
-        if not controlsAvailable() or paused or os.clock() < lastAction then return end
-        due = os.clock()
+        local now = os.clock()
+        if not controlsAvailable() or paused or now < nextHopAt() or not canLeave(now) then return end
+        due = now
     end)
     reportStage("S07","Đang kết nối sự kiện…")
     local connections = {}
     local function connect(readSignal, callback)
         local ok, connection = pcall(function() return readSignal():Connect(callback) end)
-        if ok and connection then table.insert(connections,connection) end
+        if ok and connection then
+            table.insert(connections,connection)
+            return true
+        end
+        return false
     end
     local releaseGraphics
     cleanup = function()
@@ -735,7 +784,6 @@ local function run()
         for _, connection in ipairs(connections) do pcall(function() connection:Disconnect() end) end
         stopWorker(currentWorker)
         if releaseGraphics then pcall(releaseGraphics,transfer or game.JobId:lower()~=job) end
-        if pulse then pcall(function() pulse:Cancel() end) end
         if resize then pcall(function() resize:Cancel() end) end
     end
     connect(function() return Teleport.TeleportInitFailed end, function(player,result,_,place,options)
@@ -771,10 +819,8 @@ local function run()
         end
         if attempt and attempt.failure then return end
         local loading = state == Enum.TeleportState.InProgress
-        if not transfer then
-            setTransfer(true)
-            saveCache("loading")
-        end
+        -- Trạng thái "hop" đã lưu trước khi gửi lệnh. Không ghi đĩa lúc Roblox đang tải.
+        if not transfer then setTransfer(true) end
         message = loading and "Đang vào server" or "Roblox đang kết nối"
         -- Một tín hiệu có thể đến trễ sau khi lệnh đã hết thời gian chờ.
         if not attempt then return end
@@ -783,12 +829,7 @@ local function run()
     end)
     connect(function() return gui.Destroying end,cleanup)
     if thirdSea[PLACE] and workspace then
-        connect(function() return game:GetService("RunService").PreRender end,function()
-            -- Chỉ lấy mốc khung hình, không quét đối tượng trong luồng render.
-            local now = os.clock()
-            if lastFrame and now-lastFrame>3 then stableAfter=now+5 end
-            lastFrame = now
-        end)
+        trackingFrames = connect(function() return game:GetService("RunService").PreRender end,onFrame)
         local ok, release, suspend = pcall(function()
             return lowGraphics(workspace,Light,game:GetService("RunService").Heartbeat,graphicsBtn)
         end)
@@ -857,7 +898,7 @@ local function run()
             after(retry,why)
             return
         end
-        if not canLeave(os.clock()) then after(5,"Chờ game ổn định") return end
+        if os.clock() < nextHopAt() or not canLeave(os.clock()) then after(3,"Chờ game ổn định") return end
         -- Kiểm tra pha lại khi HTTP trả về, tránh bỏ qua trăng vừa lên.
         local s = snapshot()
         if s.full and s.populationReady and not sentHere and sendAttempts<3 then after(4,"Xác minh lại") return end
@@ -867,10 +908,11 @@ local function run()
         local attempt = {id=id,method=useBrowser and "Browser" or "Teleport",
             deadline=os.clock()+hopTimeout,limit=os.clock()+75,started=false}
         activeHop = attempt
-        lastAction = os.clock()+gap
         pace.lastHop = os.time()
         saveCache("hop")
-        if not canLeave(os.clock()) then activeHop=nil return end
+        if os.clock() < nextHopAt() or not canLeave(os.clock()) then activeHop=nil return end
+        lastAttemptAt = os.clock()
+        lastAction = lastAttemptAt+gap
         message = "Chờ chuyển server"
         hopNote = string.format("Đích %d/%d · %s · %s",used,size,attempt.method,id:sub(1,8))
         -- pcall thành công chỉ cho biết lệnh đã được gọi. Xác nhận qua sự kiện của Roblox.
@@ -913,7 +955,7 @@ local function run()
                 activeHop = nil
                 stopWorker(currentWorker)
                 hopNote = "Lỗi ở bước "..text
-            warn(VERSION.." | "..hopNote)
+                warn(VERSION.." | "..hopNote)
                 lastAction = math.max(lastAction,os.clock()+15)
                 sendAfter = lastAction
                 after(15,"Thử lại")
@@ -935,23 +977,24 @@ local function run()
             end
             return
         end
-        if now >= due and now >= lastAction then
-            if not canLeave(now) then after(5,"Chờ game ổn định") return end
+        if now >= due and now >= nextHopAt() then
+            if not canLeave(now) then after(3,"Chờ game ổn định") return end
             launch("Tìm server "..targetText,hop)
         end
     end
     local function draw(s, now)
-        local remaining = math.max(0,math.ceil(math.max(due,lastAction)-now))
+        local readyAt = nextHopAt()
+        local remaining = math.max(0,math.ceil(math.max(due,readyAt)-now))
         local c = s.full == nil and amber or s.full and mint or violet
         local heading = s.full == nil and "Chưa rõ pha trăng" or s.full and "Full Moon" or "Không có Full Moon"
         local sub = message ~= "" and message or s.clock .. "  ·  "..s.used.."/"..s.size
-        local note = "Scout 1.7  ·  "..s.note.."  ·  Tìm "..targetText
+        local note = "Scout 1.9  ·  "..s.note.."  ·  Tìm "..targetText
         if s.endsAt then
             local left = math.max(0,s.endsAt-os.time())
             note = string.format("Dự kiến còn %02d:%02d · 05:00 giờ game",math.floor(left/60),left%60)
         end
         if blockReason then
-            c, sub, note = red, blockReason, "Scout 1.7 · "..blockReason
+            c, sub, note = red, blockReason, "Scout 1.9 · "..blockReason
             if not webhook and blockReason == "Chưa điền WebhookUrl" then note = "Điền URL webhook của #api ở đầu file" end
         elseif transfer and not activeHop then
             c, sub, note = amber, message, hopNote
@@ -965,7 +1008,16 @@ local function run()
             end
         elseif confirmedAt and not sentHere and now >= sendAfter then
             sub = "Đang xác nhận pha trăng…"
+        elseif now < stableAfter then
+            c, sub = amber, "Máy chậm · nghỉ "..remaining.."s"
+            note = "Chờ hình ảnh ổn định  ·  "..tostring(pace.fps or 0).." FPS"
+        elseif message == "" and not s.full and trackingFrames and smoothWindows < 2 and now-started < 4.5 then
+            sub = "Đang đo FPS…"
         else
+            if message == "" and not s.full then
+                sub = smoothWindows >= 2 and "Dò nhanh" or "Dò thường"
+                if pace.fps then sub = sub.." · "..pace.fps.." FPS" end
+            end
             if s.full and not s.populationReady and not sentHere then sub = "Đợi số người" end
             sub = sub .. "  ·  "..remaining.."s"
             if confirmedAt and not sentHere then note = "Chờ gửi lại Discord"
@@ -975,10 +1027,10 @@ local function run()
         clockLabel.Text, countLabel.Text, visitedLabel.Text = s.clock, s.used.." / "..s.size, tostring(visited)
         disc.BackgroundColor3, lamp.BackgroundColor3, border.Color, bar.BackgroundColor3 = c,c,c,c
         shade.Visible = s.full ~= true
-        local pct = (busy or blockReason or transfer) and 1 or math.clamp(1-remaining/math.max(span,lastAction-(due-span),1),0,1)
+        local pct = (busy or blockReason or transfer) and 1 or math.clamp(1-remaining/math.max(span,readyAt-(due-span),1),0,1)
         bar.Size = UDim2.fromScale(pct,1)
         pauseBtn.TextColor3 = controlsAvailable() and white or muted
-        nextBtn.BackgroundColor3 = controlsAvailable() and not paused and now >= lastAction and violet or muted
+        nextBtn.BackgroundColor3 = controlsAvailable() and not paused and now >= readyAt and canLeave(now) and violet or muted
         local view = gui.AbsoluteSize
         if view and view.X > 0 and view.Y > 0 then
             scale.Scale = math.clamp(math.min((view.X-16)/352,(view.Y-topOffset-8)/258),0.5,1)
