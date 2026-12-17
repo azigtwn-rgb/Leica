@@ -1,4 +1,4 @@
--- LEICA  /  MOON SCOUT 1.6     Dùng riêng trên máy dò ở Third Sea.
+-- LEICA  /  MOON SCOUT 1.7     Dùng riêng trên máy dò ở Third Sea.
 -- Đặt một bản trong Auto Execute. File tự chờ game tải xong ở mỗi lần vào server.
 -- Chỉ lưu URL webhook trên máy riêng. Tuyệt đối không đăng bản đã điền URL lên GitHub.
 local Settings = {
@@ -13,10 +13,14 @@ local Settings = {
     LowGraphics = true,    -- Giảm đồ họa trên máy dò. Có thể bật/tắt trên thanh trăng.
     ReduceMap = true,      -- Giảm bóng, hiệu ứng và lớp ảnh trên map.
     ReduceSkins = true,    -- Giảm texture trang phục, nhân vật và phụ kiện.
+    MinHopSeconds = 22,    -- Khoảng cách tối thiểu giữa hai yêu cầu chuyển server.
+    RestEvery = 12,        -- Sau số lần chuyển thành công này, nghỉ tại chỗ nhưng vẫn dò trăng.
+    RestSeconds = 45,
+    SafeGraphics = true,   -- Giữ đèn và texture lưới 3D. Giới hạn công việc mỗi khung hình.
 }
 
 
-local VERSION = "Leica Scout 1.6"
+local VERSION = "Leica Scout 1.7"
 local stage, gui, banner, cleanup = "S01", nil, nil, nil
 local function notify(text)
     pcall(function()
@@ -64,7 +68,14 @@ end
 local function startInterface()
     local players = game:GetService("Players")
     -- Auto Execute có thể gọi file ngay từ màn hình tải. Không tạo GUI hay gửi yêu cầu ở đây.
-    while not game:IsLoaded() do task.wait(0.25) end
+    local waiting = os.clock()
+    while not game:IsLoaded() do
+        if os.clock()-waiting >= 120 then
+            pcall(warn,VERSION.." · S01 · Roblox vẫn đang tải, chưa gửi lệnh chuyển")
+            waiting = os.clock()
+        end
+        task.wait(0.5)
+    end
     local deadline = os.clock()+30
     while not players.LocalPlayer and os.clock() < deadline do task.wait(0.15) end
     local player = players.LocalPlayer
@@ -102,27 +113,33 @@ end
 -- Sky, MoonTextureId, MoonPhase, ClockTime, PlayerGui hay dữ liệu của server.
 local function lowGraphics(world, light, heartbeat, button)
     local active, restoring, tick = false, false, nil
+    local suspended, modified = false, 0
+    local lightMode = Settings.SafeGraphics ~= false
+    local maxChanges = lightMode and 4096 or 8192
     local connections, stack, queued = {}, {}, {}
     local saved = setmetatable({}, {__mode="k"})
     local lastRestored
     local effects = {
         ParticleEmitter=true, Trail=true, Beam=true, Smoke=true, Fire=true, Sparkles=true,
         BloomEffect=true, BlurEffect=true, SunRaysEffect=true, DepthOfFieldEffect=true,
-        PointLight=true, SpotLight=true, SurfaceLight=true,
     }
     local skin = {Shirt="ShirtTemplate",Pants="PantsTemplate",ShirtGraphic="Graphic"}
     local function change(item, key, value)
         local before = item[key]
-        if before == nil or before == value then return end
+        if before == nil or before == value or modified >= maxChanges then return end
         item[key] = value
         if not saved[item] then saved[item] = {} end
-        if not saved[item][key] then saved[item][key] = {before,value} end
+        if not saved[item][key] then
+            saved[item][key] = {before,value}
+            modified = modified+1
+        end
     end
     local function restore(item)
         local props = saved[item]
         saved[item] = nil
         if not props then return end
         for key, pair in pairs(props) do
+            modified = math.max(0,modified-1)
             pcall(function()
                 -- Không ghi đè giá trị mới nếu game đã đổi nó trong lúc Scout chạy.
                 if item[key] == pair[2] then item[key] = pair[1] end
@@ -154,6 +171,7 @@ local function lowGraphics(world, light, heartbeat, button)
             or class == "MeshPart" or class == "SpecialMesh" then
             if map ~= skins and onCharacter(item) ~= skins then return end
             if not map and not skins then return end
+            if lightMode and (class=="MeshPart" or class=="SpecialMesh") then return end
             if effects[class] then change(item,"Enabled",false)
             elseif class == "MeshPart" then change(item,"TextureID","")
             elseif class == "SpecialMesh" then change(item,"TextureId","")
@@ -182,21 +200,27 @@ local function lowGraphics(world, light, heartbeat, button)
     end
     local function pump()
         -- Giới hạn cả thời gian và số đối tượng. Không quét lại map mỗi frame.
-        local deadline = os.clock()+0.0015
-        for _=1,120 do
+        if suspended then return end
+        local deadline = os.clock()+(lightMode and 0.0007 or 0.0015)
+        for _=1,(lightMode and 48 or 120) do
             if restoring then
                 local item = next(saved,lastRestored)
                 lastRestored = item
                 if not item then
                     restoring = false
+                    modified = 0
                     updateButton()
                     break
                 end
                 restore(item)
+            elseif modified >= maxChanges then
+                stack, queued = {}, {}
+                break
             elseif active and #stack > 0 then
                 local entry = stack[#stack]
                 if type(entry) == "table" and entry.children then
                     local item = entry.children[entry.index]
+                    entry.children[entry.index] = nil
                     entry.index = entry.index-1
                     if entry.index == 0 then table.remove(stack) end
                     pcall(visit,item,true)
@@ -218,7 +242,7 @@ local function lowGraphics(world, light, heartbeat, button)
         if not tick then tick = heartbeat:Connect(pump) end
     end
     local function incoming(item)
-        if active then
+        if active and not suspended and modified < maxChanges and #stack < 512 then
             push(item,false)
             startPump()
         end
@@ -230,7 +254,7 @@ local function lowGraphics(world, light, heartbeat, button)
         if tick then tick:Disconnect() tick = nil end
     end
     local function toggle()
-        if restoring then return end
+        if restoring or suspended then return end
         if active then
             stop()
             restoring = true
@@ -244,11 +268,25 @@ local function lowGraphics(world, light, heartbeat, button)
         updateButton()
         startPump()
     end
-    local function release()
+    local function suspend(on)
+        suspended = on
+        if on then
+            if tick then tick:Disconnect() tick=nil end
+        elseif restoring or #stack > 0 then
+            startPump()
+        end
+    end
+    local function release(leaving)
         stop()
-        restoring = false
-        for item in pairs(saved) do restore(item) end
-        lastRestored = nil
+        suspended = false
+        if leaving then
+            -- Roblox đang bỏ DataModel cũ. Không tải lại hàng nghìn texture khi rời.
+            saved, lastRestored, modified = {}, nil, 0
+            restoring = false
+        elseif next(saved) then
+            restoring = true
+            startPump()
+        end
     end
     local function safeToggle()
         local ok = pcall(toggle)
@@ -260,7 +298,7 @@ local function lowGraphics(world, light, heartbeat, button)
     button.Activated:Connect(safeToggle)
     updateButton()
     if Settings.LowGraphics then safeToggle() end
-    return release
+    return release,suspend
 end
 
 local function run()
@@ -292,6 +330,9 @@ local function run()
     local scanTime = math.clamp(tonumber(Settings.ScanSeconds) or 12, 8, 300)
     local hopTimeout = math.clamp(tonumber(Settings.HopTimeout) or 12, 8, 45)
     local holdTime = math.clamp(tonumber(Settings.HoldSeconds) or 45, 5, 300)
+    local gap = math.clamp(tonumber(Settings.MinHopSeconds) or 22,15,180)
+    local restEvery = math.clamp(math.floor(tonumber(Settings.RestEvery) or 12),3,100)
+    local restSeconds = math.clamp(tonumber(Settings.RestSeconds) or 45,15,300)
     local priority, targets = {}, {}
     if type(Settings.TargetPlayers) == "table" then
         for _, count in ipairs(Settings.TargetPlayers) do
@@ -462,7 +503,10 @@ local function run()
     end
     header.Activated:Connect(function() expand(not expanded) end)
     local running = true
-    local function alive() return running and gui.Parent == host and Players.LocalPlayer == me end
+    local function alive()
+        return running and gui.Parent == host and Players.LocalPlayer == me and game.PlaceId == PLACE
+            and tostring(game.JobId):lower() == job
+    end
     local blockReason
     if not thirdSea[PLACE] then blockReason = "Cần vào Sea 3 · "..placeText
     elseif not validId(job) or game.PrivateServerId ~= "" then blockReason = "Cần server công khai"
@@ -474,6 +518,31 @@ local function run()
     local cacheName = "LeicaScout_" .. tostring(me.UserId)
     local cachePath = "Leica/" .. cacheName .. ".json"
     local memory = {seen={}, sent={}}
+    local pace = {place=PLACE,job=job,hops=0,restUntil=0,lastHop=0,phase="ready"}
+    local function loadPace(saved)
+        local p = saved.pace
+        local now = os.time()
+        if type(p) ~= "table" or p.place ~= PLACE or not validId(p.job)
+            or type(p.at) ~= "number" or p.at > now or now-p.at > 900 then return end
+        if type(p.hops)=="number" and p.hops%1==0 and p.hops>=0 then
+            pace.hops = p.hops % restEvery
+        end
+        if type(p.lastHop)=="number" and p.lastHop<=now and now-p.lastHop<=900 then
+            pace.lastHop=p.lastHop
+        end
+        if type(p.restUntil)=="number" and p.restUntil>now and p.restUntil<=now+300 then
+            pace.restUntil=p.restUntil
+        end
+        if p.job ~= job and pace.lastHop>0 and (p.phase=="hop" or p.phase=="loading") then
+            pace.hops=pace.hops+1
+            if pace.hops>=restEvery then
+                pace.hops=0
+                pace.restUntil=now+restSeconds
+            end
+        elseif p.job==job and (p.phase=="loading" or p.phase=="hop") then
+            pace.restUntil=math.max(pace.restUntil,now+gap)
+        end
+    end
     local cursor
     local function validCursor(value)
         return type(value) == "string" and #value > 0 and #value < 1024
@@ -486,6 +555,7 @@ local function run()
         if not ok or type(data) ~= "string" or #data > 48000 then return end
         local parsed, saved = pcall(Http.JSONDecode,Http,data)
         if not parsed or type(saved) ~= "table" then return end
+        loadPace(saved)
         local page = saved.page
         if type(page) == "table" and page.place == PLACE and validCursor(page.cursor)
             and type(page.at) == "number" and page.at <= os.time() and os.time()-page.at < 300 then
@@ -504,9 +574,13 @@ local function run()
             end
         end
     end
-    local function saveCache()
-        local data = Http:JSONEncode({seen=memory.seen, sent=memory.sent,
-            page=cursor and {place=PLACE,cursor=cursor,at=os.time()} or nil})
+    local function saveCache(phase)
+        if not alive() then return end
+        pace.at = os.time()
+        pace.phase = phase or pace.phase
+        local ok, data = pcall(Http.JSONEncode,Http,{seen=memory.seen, sent=memory.sent, pace=pace,
+            page=cursor and {place=PLACE,cursor=cursor,at=pace.at} or nil})
+        if not ok or type(data)~="string" then return end
         pcall(function() Teleport:SetTeleportSetting(cacheName,data) end)
         pcall(function()
             if not isfolder("Leica") then makefolder("Leica") end
@@ -517,7 +591,9 @@ local function run()
         memory.seen[id] = os.time()
         saveCache()
     end
+    local currentWorker
     local function stopWorker(worker)
+        if currentWorker==worker then currentWorker=nil end
         if type(worker) == "thread" and coroutine.status(worker) == "suspended" then
             pcall(task.cancel,worker)
         end
@@ -526,16 +602,14 @@ local function run()
         -- Không in lỗi HTTP gốc vì một số môi trường ghi cả URL.
         options.Timeout = 10
         options.Redirect = false
+        -- Một số môi trường bỏ qua Timeout, kể cả khi gửi webhook.
         local ok, response
-        if options.Method == "GET" then
-            -- Một số môi trường bỏ qua Timeout. Không để truy vấn danh sách giữ nút Đổi mãi.
-            local deadline = os.clock()+12
-            local worker = task.spawn(function() ok, response = pcall(send,options) end)
-            while ok == nil and alive() and os.clock() < deadline do task.wait(0.2) end
-            if ok == nil then stopWorker(worker) return 0,nil end
-        else
-            ok, response = pcall(send,options)
-        end
+        local deadline = os.clock()+12
+        local worker = task.spawn(function() ok, response = pcall(send,options) end)
+        currentWorker = worker
+        while ok == nil and alive() and os.clock() < deadline do task.wait(0.2) end
+        stopWorker(worker)
+        if ok == nil then return 0,nil end
         if not ok or type(response) ~= "table" then return 0,nil end
         local code = tonumber(response.StatusCode) or 0
         local body = response.Body
@@ -605,6 +679,19 @@ local function run()
     local confirmedAt, sendAfter = nil, 0
     local sentHere, sendAttempts, hopFailures, visited = false, 0, 0, 0
     local lastAction, message, hopNote = 0, "", ""
+    local transfer, suspendGraphics, lastFrame = false, nil, nil
+    local stableAfter = 0
+    local function setTransfer(on)
+        transfer = on
+        if suspendGraphics then pcall(suspendGraphics,on) end
+    end
+    local function canLeave(now)
+        if transfer or not alive() or not game:IsLoaded() then return false end
+        if workspace and not workspace.CurrentCamera then return false end
+        if now<stableAfter or (lastFrame and now-lastFrame>3) then return false end
+        if me.GetAttribute and me:GetAttribute("LoadComplete")==false then return false end
+        return true
+    end
     local function after(seconds, note)
         span, due, message = seconds, os.clock() + seconds, note
     end
@@ -612,6 +699,9 @@ local function run()
     if not blockReason then
         loadCache()
         mark(job)
+        -- Cache dùng giây Unix nguyên. Cộng 1s cho biên làm tròn giữa hai phiên.
+        lastAction = started + math.max(0,math.max(pace.lastHop+gap+1,pace.restUntil)-os.time())
+        if lastAction > due then message = "Nghỉ giữa lượt dò" end
         for _ in pairs(memory.seen) do visited = visited + 1 end
         sentHere = memory.sent[job] ~= nil and os.time()-memory.sent[job] <= 180
         if sentHere then after(scanTime, "Đã báo server này") end
@@ -619,7 +709,7 @@ local function run()
         expand(true)
     end
     local function controlsAvailable()
-        return alive() and not blockReason and not busy and not activeHop
+        return alive() and not blockReason and not busy and not activeHop and not transfer
     end
     pauseBtn.Activated:Connect(function()
         if not controlsAvailable() then return end
@@ -642,14 +732,24 @@ local function run()
     cleanup = function()
         if not running then return end
         running = false
-        if releaseGraphics then pcall(releaseGraphics) end
         for _, connection in ipairs(connections) do pcall(function() connection:Disconnect() end) end
+        stopWorker(currentWorker)
+        if releaseGraphics then pcall(releaseGraphics,transfer or game.JobId:lower()~=job) end
         if pulse then pcall(function() pulse:Cancel() end) end
         if resize then pcall(function() resize:Cancel() end) end
     end
     connect(function() return Teleport.TeleportInitFailed end, function(player,result,_,place,options)
         local attempt = activeHop
-        if not attempt or player ~= me or (place and place ~= 0 and place ~= PLACE) then return end
+        if player ~= me or (place and place ~= 0 and place ~= PLACE) then return end
+        if not attempt then
+            if transfer then
+                setTransfer(false)
+                lastAction=math.max(lastAction,os.clock()+gap)
+                after(gap,"Chuyển thất bại")
+                saveCache("failed")
+            end
+            return
+        end
         if options then
             local ok, target = pcall(function() return options.ServerInstanceId end)
             if ok and type(target) == "string" and target ~= "" and target:lower() ~= attempt.id then return end
@@ -658,23 +758,41 @@ local function run()
     end)
     connect(function() return me.OnTeleport end, function(state,place)
         local attempt = activeHop
-        if not attempt or (place and place ~= 0 and place ~= PLACE) then return end
+        if place and place ~= 0 and place ~= PLACE then return end
         if state == Enum.TeleportState.Failed then
-            attempt.failure = attempt.failure or "Failure"
+            if attempt then attempt.failure = attempt.failure or "Failure"
+            elseif transfer then
+                setTransfer(false)
+                lastAction=math.max(lastAction,os.clock()+gap)
+                after(gap,"Chuyển thất bại")
+                saveCache("failed")
+            end
             return
         end
-        if attempt.failure then return end
+        if attempt and attempt.failure then return end
         local loading = state == Enum.TeleportState.InProgress
+        if not transfer then
+            setTransfer(true)
+            saveCache("loading")
+        end
+        message = loading and "Đang vào server" or "Roblox đang kết nối"
+        -- Một tín hiệu có thể đến trễ sau khi lệnh đã hết thời gian chờ.
+        if not attempt then return end
         attempt.started = true
         attempt.deadline = math.min(attempt.limit,math.max(attempt.deadline,os.clock()+(loading and 55 or 35)))
-        message = loading and "Đang vào server" or "Roblox đang kết nối"
     end)
     connect(function() return gui.Destroying end,cleanup)
     if thirdSea[PLACE] and workspace then
-        local ok, release = pcall(function()
+        connect(function() return game:GetService("RunService").PreRender end,function()
+            -- Chỉ lấy mốc khung hình, không quét đối tượng trong luồng render.
+            local now = os.clock()
+            if lastFrame and now-lastFrame>3 then stableAfter=now+5 end
+            lastFrame = now
+        end)
+        local ok, release, suspend = pcall(function()
             return lowGraphics(workspace,Light,game:GetService("RunService").Heartbeat,graphicsBtn)
         end)
-        if ok then releaseGraphics = release else graphicsBtn.Text = "Đồ họa gốc · Chưa thể giảm" end
+        if ok then releaseGraphics,suspendGraphics = release,suspend else graphicsBtn.Text = "Đồ họa gốc · Chưa thể giảm" end
     else
         graphicsBtn.Text = "Giảm đồ họa khi vào Sea 3"
     end
@@ -684,7 +802,7 @@ local function run()
         local code, result = requestOnce({
             Url=webhook,Method="POST",Headers={["Content-Type"]="application/json"},Body=body,
         })
-        if not alive() then return end
+        if not alive() or transfer then return end
         if (code == 200 and result and result.id) or code == 204 then
             memory.sent[job] = os.time()
             sentHere = true
@@ -695,9 +813,14 @@ local function run()
             expand(true)
         else
             sendAttempts = sendAttempts + 1
-            local seconds = retryDelay(result, code == 429 and 30 or math.min(60, 6 * 2^(sendAttempts-1)))
+            local seconds = retryDelay(result, code == 429 and 30 or math.min(60, 6 * 2^math.min(4,sendAttempts-1)))
             local why = code == 0 and "Lỗi mạng" or "Webhook · "..code
             sendAfter = os.clock()+seconds
+            if sendAttempts>=3 then
+                pcall(warn,VERSION.." · Không xác nhận được webhook sau 3 lần gửi tại server này")
+                after(seconds,"Chưa gửi được Discord")
+                return
+            end
             after(seconds, why)
         end
     end
@@ -705,7 +828,7 @@ local function run()
     local function retryHop(attempt, reason)
         rejected[attempt.id] = os.time()+120
         hopFailures = hopFailures + 1
-        local delay = math.min(45,4*2^math.min(4,hopFailures-1))
+        local delay = math.max(5, math.ceil(lastAction-os.clock()), math.min(90,6*2^math.min(4,hopFailures-1)))
         local display = {
             NoSignal="Chưa có phản hồi", Timeout="Kết nối quá lâu", Failure="Chuyển thất bại",
             GameFull="Server đã đầy", GameEnded="Server đã đóng", GameNotFound="Mất server",
@@ -714,6 +837,7 @@ local function run()
         }
         if reason == "Flooded" or reason == "Unauthorized" then delay = math.max(60,delay) end
         if reason == "IsTeleporting" then delay = math.max(30,delay) end
+        if hopFailures%5==0 then delay = math.max(restSeconds,delay) end
         if reason == "NoSignal" or reason == "CallError" then
             preferTeleport = attempt.method == "Browser"
         end
@@ -721,22 +845,32 @@ local function run()
         warn(string.format(VERSION.." | %s | place=%s | đích=%s | thử lại sau %ds",
             hopNote,placeText,attempt.id:sub(1,8),delay))
         lastAction = os.clock()+delay
+        pace.restUntil = os.time()+delay
+        saveCache("failed")
         after(delay,display[reason] or "Thử lại")
     end
     local function hop()
         local id, why, retry, used, size = findTarget()
-        if not alive() then return end
-        lastAction = os.clock()+retry
-        if not id then after(retry,why) return end
+        if not alive() or transfer then return end
+        if not id then
+            lastAction = os.clock()+retry
+            after(retry,why)
+            return
+        end
+        if not canLeave(os.clock()) then after(5,"Chờ game ổn định") return end
         -- Kiểm tra pha lại khi HTTP trả về, tránh bỏ qua trăng vừa lên.
         local s = snapshot()
-        if s.full and s.populationReady and not sentHere then after(4,"Xác minh lại") return end
+        if s.full and s.populationReady and not sentHere and sendAttempts<3 then after(4,"Xác minh lại") return end
         -- Dùng cách chọn server của v16 (fn26) khi có. Chỉ một đích và một lệnh mỗi lượt.
         local browser = Storage:FindFirstChild("__ServerBrowser")
         local useBrowser = not preferTeleport and browser and browser:IsA("RemoteFunction")
         local attempt = {id=id,method=useBrowser and "Browser" or "Teleport",
             deadline=os.clock()+hopTimeout,limit=os.clock()+75,started=false}
         activeHop = attempt
+        lastAction = os.clock()+gap
+        pace.lastHop = os.time()
+        saveCache("hop")
+        if not canLeave(os.clock()) then activeHop=nil return end
         message = "Chờ chuyển server"
         hopNote = string.format("Đích %d/%d · %s · %s",used,size,attempt.method,id:sub(1,8))
         -- pcall thành công chỉ cho biết lệnh đã được gọi. Xác nhận qua sự kiện của Roblox.
@@ -749,6 +883,7 @@ local function run()
             if not ok then attempt.failure = "CallError"
             elseif result == false then attempt.failure = "Declined" end
         end)
+        currentWorker = worker
         while alive() and not attempt.failure and os.clock() < attempt.deadline do task.wait(0.2) end
         if attempt.failure == "Failure" and alive() then
             -- TeleportInitFailed có thể mang mã chi tiết ngay sau OnTeleport.Failed.
@@ -757,6 +892,15 @@ local function run()
         activeHop = nil
         stopWorker(worker)
         if not alive() or game.JobId:lower() ~= job then return end
+        if attempt.started and not attempt.failure then
+            -- Roblox đã xác nhận chuyển. Hết giờ chờ không đồng nghĩa đã hủy.
+            -- Giữ khóa cho tới khi có lỗi xác nhận hoặc phiên này kết thúc.
+            message = "Chờ Roblox hoàn tất"
+            hopNote = "Đã chuyển lệnh · Không gửi chồng"
+            pcall(warn, VERSION.." · Chưa có kết quả chuyển server")
+            return
+        end
+        setTransfer(false)
         local reason = attempt.failure or (attempt.started and "Timeout" or "NoSignal")
         retryHop(attempt,reason)
     end
@@ -767,9 +911,10 @@ local function run()
             busy = false
             if alive() and not ok then
                 activeHop = nil
+                stopWorker(currentWorker)
                 hopNote = "Lỗi ở bước "..text
             warn(VERSION.." | "..hopNote)
-                lastAction = os.clock()+15
+                lastAction = math.max(lastAction,os.clock()+15)
                 sendAfter = lastAction
                 after(15,"Thử lại")
             end
@@ -778,33 +923,38 @@ local function run()
     local function step(s, now)
         -- Danh sách công khai chưa tính Scout. Khi đã vào, gửi đúng số người đo được,
         -- kể cả khi Scout vừa chiếm chỗ cuối. Main tự kiểm tra số chỗ cho cả nhóm.
-        if s.full and s.populationReady then
+        if s.full and s.populationReady and sendAttempts<3 then
             confirmedAt = confirmedAt or now
         else
             confirmedAt = nil
         end
-        if paused or busy or blockReason then return end
+        if paused or busy or blockReason or transfer then return end
         if confirmedAt and not sentHere then
             if now >= math.max(confirmedAt+2, started+6, sendAfter) then
                 launch("Đang gửi Discord", function() report(s) end)
             end
             return
         end
-        if now >= due and now >= lastAction then launch("Tìm server "..targetText,hop) end
+        if now >= due and now >= lastAction then
+            if not canLeave(now) then after(5,"Chờ game ổn định") return end
+            launch("Tìm server "..targetText,hop)
+        end
     end
     local function draw(s, now)
-        local remaining = math.max(0,math.ceil(due-now))
+        local remaining = math.max(0,math.ceil(math.max(due,lastAction)-now))
         local c = s.full == nil and amber or s.full and mint or violet
         local heading = s.full == nil and "Chưa rõ pha trăng" or s.full and "Full Moon" or "Không có Full Moon"
         local sub = message ~= "" and message or s.clock .. "  ·  "..s.used.."/"..s.size
-        local note = "Scout 1.6  ·  "..s.note.."  ·  Tìm "..targetText
+        local note = "Scout 1.7  ·  "..s.note.."  ·  Tìm "..targetText
         if s.endsAt then
             local left = math.max(0,s.endsAt-os.time())
             note = string.format("Dự kiến còn %02d:%02d · 05:00 giờ game",math.floor(left/60),left%60)
         end
         if blockReason then
-            c, sub, note = red, blockReason, "Scout 1.6 · "..blockReason
+            c, sub, note = red, blockReason, "Scout 1.7 · "..blockReason
             if not webhook and blockReason == "Chưa điền WebhookUrl" then note = "Điền URL webhook của #api ở đầu file" end
+        elseif transfer and not activeHop then
+            c, sub, note = amber, message, hopNote
         elseif paused then
             c, sub = amber, "Đã tạm dừng"
         elseif busy then
@@ -825,7 +975,7 @@ local function run()
         clockLabel.Text, countLabel.Text, visitedLabel.Text = s.clock, s.used.." / "..s.size, tostring(visited)
         disc.BackgroundColor3, lamp.BackgroundColor3, border.Color, bar.BackgroundColor3 = c,c,c,c
         shade.Visible = s.full ~= true
-        local pct = (busy or blockReason) and 1 or math.clamp(1-(due-now)/math.max(span,1),0,1)
+        local pct = (busy or blockReason or transfer) and 1 or math.clamp(1-remaining/math.max(span,lastAction-(due-span),1),0,1)
         bar.Size = UDim2.fromScale(pct,1)
         pauseBtn.TextColor3 = controlsAvailable() and white or muted
         nextBtn.BackgroundColor3 = controlsAvailable() and not paused and now >= lastAction and violet or muted
@@ -837,14 +987,21 @@ local function run()
     local introUntil = os.clock()+2
     banner.Text = VERSION.."\n"..(blockReason or "Đã chạy · Chạm thanh trăng ở trên")
     while alive() do
-        stage = "S08"
-        local now, s = os.clock(), snapshot()
-        stage = "S09"
-        draw(s,now)
-        banner.Visible = now < introUntil
-        stage = "S10"
-        step(s,now)
-        task.wait(0.33)
+        if transfer then
+            -- DataModel cũ có thể bị dỡ từng phần. Chỉ cập nhật dòng trạng thái.
+            status.Text = message
+            detail.Text = hopNote
+            task.wait(1)
+        else
+            stage = "S08"
+            local now, s = os.clock(), snapshot()
+            stage = "S09"
+            draw(s,now)
+            banner.Visible = now < introUntil
+            stage = "S10"
+            step(s,now)
+            task.wait(paused and 1 or 0.5)
+        end
     end
     cleanup()
     if gui.Parent then gui:Destroy() end
