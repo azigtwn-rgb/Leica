@@ -1,4 +1,4 @@
--- LEICA  /  MOON SCOUT 1.9     Dùng riêng trên máy dò ở Third Sea.
+-- LEICA  /  MOON SCOUT 2.0     Dùng riêng trên máy dò ở Third Sea.
 -- Đặt một bản trong Auto Execute. File tự chờ game tải xong ở mỗi lần vào server.
 -- Chỉ lưu URL webhook trên máy riêng. Tuyệt đối không đăng bản đã điền URL lên GitHub.
 local Settings = {
@@ -19,10 +19,12 @@ local Settings = {
     SlowHopSeconds = 30,   -- Khi FPS thấp hoặc không đo được. Dưới 12 FPS sẽ tạm dừng hop.
     RestEvery = 8,         -- Nghỉ sau mỗi 8 lần chuyển thành công, vẫn dò trăng.
     RestSeconds = 30,
+    DuskWaitSeconds = 12,  -- Chờ thêm tối đa chừng này giây nếu sắp đến 18:00 giờ game.
+    MoonWaitSeconds = 45,  -- Chờ lâu hơn khi có dấu hiệu trăng tròn. Chỉ báo sau khi xác nhận ban đêm.
 }
 
 
-local VERSION = "Leica Scout 1.9"
+local VERSION = "Leica Scout 2.0"
 local stage, gui, banner, cleanup = "S01", nil, nil, nil
 local function notify(text)
     pcall(function()
@@ -381,7 +383,12 @@ local function run()
 
     -- Cùng quy ước với v16 trong fn56, IsFullMoon và fn12. Ưu tiên MoonPhase khi có.
     local function observe(hour, phase, texture)
-        if hour >= 5 and hour < 18 then return false, "Ban ngày" end
+        if hour >= 5 and hour < 18 then
+            -- Pha đọc lúc trời sáng chỉ dùng để xếp lịch, không đủ để báo Discord.
+            local hint = phase == 5 or texture:match("%f[%d]9709149431%f[%D]") ~= nil
+                or texture:match("%f[%d]9709149052%f[%D]") ~= nil
+            return false, hint and "Chờ xác minh lúc tối" or "Ban ngày", hint
+        end
         if type(phase) == "number" then
             if phase == 5 then return true, "Pha 5" end
             return false, "Pha " .. tostring(phase)
@@ -415,12 +422,61 @@ local function run()
         if left >= 1 and left <= 3600 then return os.time()+math.floor(left+0.5) end
         return nil
     end
+    -- Chỉ ngoại suy trong cùng một buổi chiều và cùng Job ID.
+    local daylight, nightSince
+    local function duskTime(hour, now)
+        if hour < 5 or hour >= 18 then
+            if daylight then nightSince = now end
+            daylight = nil
+            return nil, false, nightSince and now-nightSince < 4
+        end
+        nightSince = nil
+        local value = hour*3600
+        local d = daylight
+        if not d or value < d.value or value-d.value > 600 or now-d.sample > 5 then
+            daylight = {value=value, moved=now, sample=now, changes=0}
+            return
+        end
+        d.sample = now
+        if value > d.value then
+            -- Bỏ mẫu đầu khi game mới đồng bộ giờ, kể cả sau một quãng đứng đồng hồ.
+            if not d.base or now-d.moved > 3 then
+                d.base, d.start, d.changes = value, now, 0
+            end
+            d.moved, d.value, d.changes = now, value, d.changes+1
+        end
+        if now-d.moved > 2 then return nil, now-d.moved >= 6 end
+        if d.changes < 3 or d.moved-d.start < 3 then return end
+        local rate = (d.value-d.base)/(d.moved-d.start)
+        if rate <= 0 then return end
+        local eta = (18*3600-d.value)/rate - (now-d.moved)
+        return math.max(0,math.ceil(eta)), false, false, rate
+    end
+    local duskLimit = math.clamp(tonumber(Settings.DuskWaitSeconds) or 12,0,60)
+    local moonLimit = math.clamp(tonumber(Settings.MoonWaitSeconds) or 45,0,120)
+    local duskDeadline, syncDeadline
+    local function watchDusk(s, now)
+        if s.confirmNight then return true end
+        if s.frozen then
+            syncDeadline = syncDeadline or now+4
+            return now < syncDeadline
+        end
+        if not s.day or not s.dusk then return false end
+        local limit = s.hint and moonLimit or duskLimit
+        if limit == 0 or s.dusk > limit then return false end
+        duskDeadline = duskDeadline or now+limit
+        return now < duskDeadline
+    end
     local function snapshot()
         local sky = Light:FindFirstChildOfClass("Sky")
         local hour = Light.ClockTime
-        local full, note = observe(hour, tonumber(Light:GetAttribute("MoonPhase")), sky and sky.MoonTextureId or "")
+        local phase = tonumber(Light:GetAttribute("MoonPhase"))
+        local full, note, hint = observe(hour, phase, sky and sky.MoonTextureId or "")
+        local dusk, frozen, confirmNight, rate = duskTime(hour,os.clock())
         local used, size = #Players:GetPlayers(), Players.MaxPlayers
         return {full = full, note = note, clock = gameTime(hour), used = used, size = size,
+            day = hour >= 5 and hour < 18, phase=phase, hint=hint, dusk=dusk, frozen=frozen,
+            confirmNight=confirmNight, rate=rate,
             endsAt = estimateEnd(hour,os.clock(),full),
             populationReady = used > 0 and used <= size}
     end
@@ -554,9 +610,53 @@ local function run()
             pace.restUntil=math.max(pace.restUntil,now+gap)
         end
     end
-    local cursor
+    local cursor, sourcePage, revisit
+    local evenings = {}
     local function validCursor(value)
         return type(value) == "string" and #value > 0 and #value < 1024
+    end
+    local function loadEvenings(saved)
+        local p, now = saved.pace, os.time()
+        if type(p) ~= "table" or p.place ~= PLACE or type(p.at) ~= "number"
+            or p.at > now or now-p.at > 900 then return end
+        if p.destination == job and (p.source == "" or validCursor(p.source)) then
+            sourcePage = p.source
+        end
+        if type(saved.evenings) ~= "table" then return end
+        local count = 0
+        for id,e in pairs(saved.evenings) do
+            if validId(id) and type(e)=="table" and type(e.at)=="number" and type(e.untilAt)=="number"
+                and type(e.seen)=="number" and e.seen<=now and now-e.seen<900
+                and e.at>=e.seen and e.at<=e.seen+900 and e.untilAt>now
+                and e.untilAt>e.at and e.untilAt<=e.at+120 then
+                if id == job then
+                    revisit = true
+                elseif count < 16 then
+                    evenings[id] = {at=e.at,untilAt=e.untilAt,seen=e.seen,hint=e.hint==true,
+                        checked=e.checked==true,source=(e.source=="" or validCursor(e.source)) and e.source or nil}
+                    count = count+1
+                end
+            end
+        end
+    end
+    local function recordEvening(s,now)
+        evenings[job] = nil
+        pace.clock, pace.moonPhase, pace.clockStopped = s.clock, s.phase, s.frozen == true
+        if revisit or not s.day or not s.dusk or not s.rate or s.dusk>870 then return end
+        local window = math.min(120,math.floor(11*3600/s.rate/2))
+        if window<10 then return end
+        local count, victim = 0,nil
+        for id,e in pairs(evenings) do
+            count=count+1
+            if not victim or e.untilAt > evenings[victim].untilAt then victim = id end
+        end
+        if count>=16 then evenings[victim]=nil end
+        local at = now+s.dusk+4
+        evenings[job] = {seen=now,at=at,untilAt=at+window,hint=s.hint,source=sourcePage}
+    end
+    local function expectedNight(id,now)
+        local e = evenings[id]
+        return e and e.at<=now and e.untilAt>now and now-e.seen<900 and not memory.sent[id]
     end
     local function loadCache()
         local ok, data = pcall(function() return Teleport:GetTeleportSetting(cacheName) end)
@@ -567,6 +667,7 @@ local function run()
         local parsed, saved = pcall(Http.JSONDecode,Http,data)
         if not parsed or type(saved) ~= "table" then return end
         loadPace(saved)
+        loadEvenings(saved)
         local page = saved.page
         if type(page) == "table" and page.place == PLACE and validCursor(page.cursor)
             and type(page.at) == "number" and page.at <= os.time() and os.time()-page.at < 300 then
@@ -589,7 +690,7 @@ local function run()
         if transfer or not alive() then return end
         pace.at = os.time()
         pace.phase = phase or pace.phase
-        local ok, data = pcall(Http.JSONEncode,Http,{seen=memory.seen, sent=memory.sent, pace=pace,
+        local ok, data = pcall(Http.JSONEncode,Http,{seen=memory.seen, sent=memory.sent, pace=pace, evenings=evenings,
             page=cursor and {place=PLACE,cursor=cursor,at=pace.at} or nil})
         if not ok or type(data)~="string" then return end
         pcall(function() Teleport:SetTeleportSetting(cacheName,data) end)
@@ -639,14 +740,18 @@ local function run()
         for id, untilAt in pairs(rejected) do
             if now >= untilAt then rejected[id] = nil end
         end
-        -- Ưu tiên 9, sau đó 10 và 11. Chọn ngẫu nhiên giữa các đích cùng mức.
+        -- Chỉ ưu tiên dự báo nếu danh sách mới vẫn có đúng Job ID và còn chỗ.
         local best, count, choice = math.huge, 0, nil
         for _, item in ipairs(rows) do
             if type(item) == "table" and validId(item.id) then
                 local id, used, size = item.id:lower(), item.playing, item.maxPlayers
                 local recent = memory.seen[id] and now-memory.seen[id]<900
                 local rank = priority[used]
-                if rank and rank <= best and id ~= job and not rejected[id] and not recent
+                local night = expectedNight(id,now)
+                if night and rank then
+                    rank = rank - #targets * (evenings[id].hint and 2 or 1)
+                end
+                if rank and rank <= best and id ~= job and not rejected[id] and (not recent or night)
                     and type(size) == "number" and size%1 == 0 and used < size then
                     if rank < best then best, count = rank, 0 end
                     count = count + 1
@@ -657,10 +762,26 @@ local function run()
         if choice then return choice.id:lower(),choice.playing,choice.maxPlayers end
     end
     local function findTarget()
+        -- Thử trang từng có server sắp tối một lần. Giữ con trỏ dò thường nếu trang đã đổi.
+        local now, check = os.time(), nil
+        for id,e in pairs(evenings) do
+            if expectedNight(id,now) and not rejected[id] and e.source and not e.checked
+                and (e.source=="" or now-e.seen<300)
+                and (not check or (e.hint and not check.hint) or (e.hint==check.hint and e.at<check.at)) then
+                check=e
+            end
+        end
+        local pageKey = check and check.source or cursor or ""
         local url = "https://games.roblox.com/v1/games/"..placeText.."/servers/Public?sortOrder=Desc&excludeFullGames=true&limit=100"
-        if cursor then url = url .. "&cursor=" .. Http:UrlEncode(cursor) end
+        if pageKey ~= "" then url = url .. "&cursor=" .. Http:UrlEncode(pageKey) end
         local code, data = requestOnce({Url=url,Method="GET",Headers={Accept="application/json"}})
         if code ~= 200 or not data or type(data.data) ~= "table" then
+            if code == 400 and check then
+                check.checked = true
+                if pageKey==cursor then cursor=nil end
+                saveCache()
+                return nil,"Trang cũ hết hạn",3
+            end
             if code == 400 and cursor then cursor = nil saveCache() end
             local errorText = "Danh sách · HTTP "..code
             if code == 0 then errorText = "Lỗi mạng · danh sách"
@@ -668,6 +789,11 @@ local function run()
             return nil, errorText, retryDelay(data,code == 429 and 45 or 20)
         end
         local id, used, size = chooseServer(data.data,os.time())
+        if check then check.checked = true end
+        if check and pageKey ~= (cursor or "") then
+            if not id then saveCache() end
+            return id, "Đổi trang dò", 3, used, size, pageKey
+        end
         local nextPage = data.nextPageCursor
         local last = data.data[#data.data]
         -- Danh sách giảm dần. Khi đã đi qua cả khoảng cần dò, quay lại trang đầu.
@@ -681,7 +807,7 @@ local function run()
         cursor = not below and validCursor(nextPage) and nextPage ~= previous and nextPage or nil
         -- Khi có đích, hop() sẽ ghi cả con trỏ và trạng thái chuyển trong cùng một lần.
         if not id and alive() and (cursor or previous) then saveCache() end
-        return id, "Chờ server "..targetText, cursor and 3 or 12, used, size
+        return id, "Chờ server "..targetText, cursor and 3 or 12, used, size, pageKey
     end
 
     local started = os.clock()
@@ -891,7 +1017,7 @@ local function run()
         after(delay,display[reason] or "Thử lại")
     end
     local function hop()
-        local id, why, retry, used, size = findTarget()
+        local id, why, retry, used, size, pageKey = findTarget()
         if not alive() or transfer then return end
         if not id then
             lastAction = os.clock()+retry
@@ -901,6 +1027,7 @@ local function run()
         if os.clock() < nextHopAt() or not canLeave(os.clock()) then after(3,"Chờ game ổn định") return end
         -- Kiểm tra pha lại khi HTTP trả về, tránh bỏ qua trăng vừa lên.
         local s = snapshot()
+        if watchDusk(s,os.clock()) then return end
         if s.full and s.populationReady and not sentHere and sendAttempts<3 then after(4,"Xác minh lại") return end
         -- Dùng cách chọn server của v16 (fn26) khi có. Chỉ một đích và một lệnh mỗi lượt.
         local browser = Storage:FindFirstChild("__ServerBrowser")
@@ -909,6 +1036,8 @@ local function run()
             deadline=os.clock()+hopTimeout,limit=os.clock()+75,started=false}
         activeHop = attempt
         pace.lastHop = os.time()
+        pace.destination, pace.source = id, pageKey
+        recordEvening(s,pace.lastHop)
         saveCache("hop")
         if os.clock() < nextHopAt() or not canLeave(os.clock()) then activeHop=nil return end
         lastAttemptAt = os.clock()
@@ -965,7 +1094,7 @@ local function run()
     local function step(s, now)
         -- Danh sách công khai chưa tính Scout. Khi đã vào, gửi đúng số người đo được,
         -- kể cả khi Scout vừa chiếm chỗ cuối. Main tự kiểm tra số chỗ cho cả nhóm.
-        if s.full and s.populationReady and sendAttempts<3 then
+        if s.full and not s.confirmNight and s.populationReady and sendAttempts<3 then
             confirmedAt = confirmedAt or now
         else
             confirmedAt = nil
@@ -978,6 +1107,7 @@ local function run()
             return
         end
         if now >= due and now >= nextHopAt() then
+            if watchDusk(s,now) then return end
             if not canLeave(now) then after(3,"Chờ game ổn định") return end
             launch("Tìm server "..targetText,hop)
         end
@@ -986,15 +1116,20 @@ local function run()
         local readyAt = nextHopAt()
         local remaining = math.max(0,math.ceil(math.max(due,readyAt)-now))
         local c = s.full == nil and amber or s.full and mint or violet
-        local heading = s.full == nil and "Chưa rõ pha trăng" or s.full and "Full Moon" or "Không có Full Moon"
+        local heading = s.full and not s.confirmNight and "Full Moon" or (s.day and "Ban ngày" or "Ban đêm").." · "..s.clock
         local sub = message ~= "" and message or s.clock .. "  ·  "..s.used.."/"..s.size
-        local note = "Scout 1.9  ·  "..s.note.."  ·  Tìm "..targetText
+        local note = "Scout 2.0  ·  "..s.note.."  ·  Tìm "..targetText
+        if s.frozen then
+            heading, note = "Giờ đứng · "..s.clock, "Kiểm tra script chỉnh giờ hoặc Fullbright"
+        elseif s.day and s.dusk and s.dusk <= 900 then
+            note = string.format("%s  ·  Còn khoảng %02d:%02d tới tối",s.note,math.floor(s.dusk/60),s.dusk%60)
+        end
         if s.endsAt then
             local left = math.max(0,s.endsAt-os.time())
             note = string.format("Dự kiến còn %02d:%02d · 05:00 giờ game",math.floor(left/60),left%60)
         end
         if blockReason then
-            c, sub, note = red, blockReason, "Scout 1.9 · "..blockReason
+            c, sub, note = red, blockReason, "Scout 2.0 · "..blockReason
             if not webhook and blockReason == "Chưa điền WebhookUrl" then note = "Điền URL webhook của #api ở đầu file" end
         elseif transfer and not activeHop then
             c, sub, note = amber, message, hopNote
@@ -1011,6 +1146,12 @@ local function run()
         elseif now < stableAfter then
             c, sub = amber, "Máy chậm · nghỉ "..remaining.."s"
             note = "Chờ hình ảnh ổn định  ·  "..tostring(pace.fps or 0).." FPS"
+        elseif s.confirmNight then
+            sub = "Vừa tối · đang kiểm tra trăng"
+        elseif s.frozen and syncDeadline and now < syncDeadline then
+            sub = "Chờ đồng bộ · "..math.ceil(syncDeadline-now).."s"
+        elseif s.day and s.dusk and duskDeadline and now < duskDeadline then
+            sub = "Chờ trời tối · ~"..s.dusk.."s"
         elseif message == "" and not s.full and trackingFrames and smoothWindows < 2 and now-started < 4.5 then
             sub = "Đang đo FPS…"
         else
@@ -1030,7 +1171,9 @@ local function run()
         local pct = (busy or blockReason or transfer) and 1 or math.clamp(1-remaining/math.max(span,readyAt-(due-span),1),0,1)
         bar.Size = UDim2.fromScale(pct,1)
         pauseBtn.TextColor3 = controlsAvailable() and white or muted
-        nextBtn.BackgroundColor3 = controlsAvailable() and not paused and now >= readyAt and canLeave(now) and violet or muted
+        nextBtn.BackgroundColor3 = controlsAvailable() and not paused and now >= readyAt and not s.confirmNight
+            and not (s.frozen and syncDeadline and now<syncDeadline)
+            and not (s.day and duskDeadline and now<duskDeadline) and canLeave(now) and violet or muted
         local view = gui.AbsoluteSize
         if view and view.X > 0 and view.Y > 0 then
             scale.Scale = math.clamp(math.min((view.X-16)/352,(view.Y-topOffset-8)/258),0.5,1)
