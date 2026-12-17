@@ -1,4 +1,4 @@
--- LEICA  /  MOON SCOUT 2.0     Dùng riêng trên máy dò ở Third Sea.
+-- LEICA  /  MOON SCOUT 2.1     Dùng riêng trên máy dò ở Third Sea.
 -- Đặt một bản trong Auto Execute. File tự chờ game tải xong ở mỗi lần vào server.
 -- Chỉ lưu URL webhook trên máy riêng. Tuyệt đối không đăng bản đã điền URL lên GitHub.
 local Settings = {
@@ -21,10 +21,11 @@ local Settings = {
     RestSeconds = 30,
     DuskWaitSeconds = 12,  -- Chờ thêm tối đa chừng này giây nếu sắp đến 18:00 giờ game.
     MoonWaitSeconds = 45,  -- Chờ lâu hơn khi có dấu hiệu trăng tròn. Chỉ báo sau khi xác nhận ban đêm.
+    LoadRecoverySeconds = 60, -- Sau hop, thử đổi server một lần nếu Blox Fruits kẹt tải. 0 để tắt.
 }
 
 
-local VERSION = "Leica Scout 2.0"
+local VERSION = "Leica Scout 2.1"
 local stage, gui, banner, cleanup = "S01", nil, nil, nil
 local function notify(text)
     pcall(function()
@@ -69,42 +70,77 @@ local function mount(host)
     end)
 end
 
+-- game:IsLoaded() chỉ là mốc của Roblox. LoadComplete là mốc của Blox Fruits trong v16.
+local function loadReason(player)
+    if not game:IsLoaded() then return "Roblox" end
+    if player.GetAttribute then
+        local flag = player:GetAttribute("LoadComplete")
+        if flag == nil then
+            -- Một số phiên không có cờ. Chỉ nhận khi đủ dấu hiệu nhân vật, dữ liệu và UI của v16.
+            local data = player.FindFirstChild and player:FindFirstChild("Data")
+            local ui = player.FindFirstChildOfClass and player:FindFirstChildOfClass("PlayerGui")
+            local character = player.Character
+            if not (data and data:FindFirstChild("Level") and ui and ui:FindFirstChild("Main")
+                and character and character:FindFirstChild("HumanoidRootPart")) then
+                return "Chưa có LoadComplete"
+            end
+        elseif flag ~= true then return "LoadComplete = false" end
+    end
+    if workspace and not workspace.CurrentCamera then return "Chưa có camera" end
+end
+
 local function startInterface()
     local players = game:GetService("Players")
     -- Auto Execute có thể gọi file ngay từ màn hình tải. Không tạo GUI hay gửi yêu cầu ở đây.
-    local waiting = os.clock()
+    local waiting, warned = os.clock(), false
     while not game:IsLoaded() do
-        if os.clock()-waiting >= 120 then
+        if os.clock()-waiting >= 60 then
             pcall(warn,VERSION.." · S01 · Roblox vẫn đang tải, chưa gửi lệnh chuyển")
+            if warned then notify("S01 · Roblox chưa tải xong, thử mở lại game") end
+            warned = true
             waiting = os.clock()
         end
         task.wait(0.5)
     end
     local deadline = os.clock()+30
-    while not players.LocalPlayer and os.clock() < deadline do task.wait(0.15) end
+    while not players.LocalPlayer do
+        if os.clock() >= deadline then
+            notify("S01 · Chờ Roblox cấp LocalPlayer")
+            deadline = os.clock()+60
+        end
+        task.wait(0.25)
+    end
     local player = players.LocalPlayer
-    if not player then return nil, "Chưa có LocalPlayer" end
     stage = "S02"
-    local host, since, readyJob
+    local host, since, readyJob, arrived, owner
     local delay = math.clamp(tonumber(Settings.StartDelay) or 2,0,30)
-    local timeout = os.clock()+120
+    local timeout = os.clock()+45
     while true do
         player = players.LocalPlayer
         local current = player and player:WaitForChild("PlayerGui",1)
         local job = game.JobId
-        -- v16 kiểm tra LoadComplete. Chỉ chờ thêm khi game thực sự đặt cờ này thành false.
-        local loading = player and player.GetAttribute and player:GetAttribute("LoadComplete") == false
-        if loading or not game:IsLoaded() or not current or not game.PlaceId or game.PlaceId == 0
-            or not job or job == "" or (workspace and not workspace.CurrentCamera) then
-            since = nil
+        local now = os.clock()
+        if not game:IsLoaded() or not current or not game.PlaceId or game.PlaceId == 0 or not job or job == "" then
+            since, arrived = nil, nil
         else
-            if not since or host ~= current or readyJob ~= job then
-                since, host, readyJob = os.clock(), current, job
+            if not arrived or host ~= current or readyJob ~= job or owner ~= player then
+                since, arrived, host, readyJob, owner = nil, now, current, job, player
             end
-            if os.clock()-since >= delay then break end
+            if loadReason(player) then
+                since = nil
+                -- Chỉ mở bảng theo dõi tải. Chưa đọc trăng, giảm đồ họa hay gửi webhook.
+                if now-arrived >= 10 then
+                    mount(host)
+                    return player, host, players, arrived
+                end
+            else
+                since = since or now
+                if now-since >= delay then break end
+            end
         end
-        if os.clock() >= timeout then
-            return nil, loading and "Game vẫn báo LoadComplete = false" or "Chưa có PlayerGui, camera hoặc Job ID"
+        if now >= timeout then
+            notify("S02 · Đang chờ PlayerGui và Job ID")
+            timeout = now+60
         end
         task.wait(0.2)
     end
@@ -319,9 +355,7 @@ local function lowGraphics(world, light, heartbeat, button)
 end
 
 local function run()
-    local me, host, Players = startInterface()
-    if me == false then return end
-    if not me then return host end
+    local me, host, Players, pendingSince = startInterface()
     reportStage("S04","Đang kiểm tra cài đặt…")
     local Light = game:GetService("Lighting")
     local Http = game:GetService("HttpService")
@@ -348,6 +382,8 @@ local function run()
     local hopTimeout = math.clamp(tonumber(Settings.HopTimeout) or 12, 8, 45)
     local holdTime = math.clamp(tonumber(Settings.HoldSeconds) or 45, 5, 300)
     local gap = math.clamp(tonumber(Settings.MinHopSeconds) or 15,15,180)
+    local recoveryDelay = tonumber(Settings.LoadRecoverySeconds) or 60
+    if recoveryDelay ~= 0 then recoveryDelay = math.clamp(recoveryDelay,45,180) end
     local slowGap = math.clamp(tonumber(Settings.SlowHopSeconds) or 30,gap,180)
     local restEvery = math.clamp(math.floor(tonumber(Settings.RestEvery) or 8),3,100)
     local restSeconds = math.clamp(tonumber(Settings.RestSeconds) or 30,15,300)
@@ -601,6 +637,10 @@ local function run()
             pace.restUntil=p.restUntil
         end
         if p.job ~= job and pace.lastHop>0 and (p.phase=="hop" or p.phase=="loading") then
+            if p.destination == job and now-pace.lastHop <= 300 then
+                pace.fromScout = true
+                pace.recovery = p.recovery == true
+            end
             pace.hops=pace.hops+1
             if pace.hops>=restEvery then
                 pace.hops=0
@@ -849,16 +889,23 @@ local function run()
         end
         lastFrame = now
     end
+    local transferTarget, transferSince
     local function setTransfer(on)
         transfer = on
+        transferTarget = on and activeHop and activeHop.id or nil
+        transferSince = on and os.clock() or nil
         if suspendGraphics then pcall(suspendGraphics,on) end
     end
-    local function canLeave(now)
+    local recoveryAllowed, recoveryLookups = false, 0
+    local function canLeave(now, rescue)
         if transfer or not alive() or not game:IsLoaded() then return false end
-        if workspace and not workspace.CurrentCamera then return false end
         if now<stableAfter or (trackingFrames and (not lastFrame or now-lastFrame>=2)) then return false end
-        if me.GetAttribute and me:GetAttribute("LoadComplete")==false then return false end
-        return true
+        if rescue then
+            return recoveryAllowed and not paused and not blockReason and trackingFrames and pace.fps
+                and pace.fps >= 12 and pendingSince and now-pendingSince >= recoveryDelay
+                and loadReason(me) ~= nil
+        end
+        return not pendingSince and not loadReason(me)
     end
     local function after(seconds, note)
         span, due, message = seconds, os.clock() + seconds, note
@@ -866,6 +913,8 @@ local function run()
     reportStage("S06","Đang đọc lịch sử server…")
     if not blockReason then
         loadCache()
+        recoveryAllowed = Settings.AutoExec ~= false and recoveryDelay > 0
+            and pace.fromScout == true and not pace.recovery
         mark(job)
         -- Cache dùng giây Unix nguyên. Cộng 1s cho biên làm tròn giữa hai phiên.
         local now = os.time()
@@ -915,6 +964,11 @@ local function run()
     connect(function() return Teleport.TeleportInitFailed end, function(player,result,_,place,options)
         local attempt = activeHop
         if player ~= me or (place and place ~= 0 and place ~= PLACE) then return end
+        local expected = attempt and attempt.id or transferTarget
+        if options and expected then
+            local ok, target = pcall(function() return options.ServerInstanceId end)
+            if ok and type(target) == "string" and target ~= "" and target:lower() ~= expected then return end
+        end
         if not attempt then
             if transfer then
                 setTransfer(false)
@@ -923,10 +977,6 @@ local function run()
                 saveCache("failed")
             end
             return
-        end
-        if options then
-            local ok, target = pcall(function() return options.ServerInstanceId end)
-            if ok and type(target) == "string" and target ~= "" and target:lower() ~= attempt.id then return end
         end
         attempt.failure = typeof(result) == "EnumItem" and result.Name or "Failure"
     end)
@@ -956,15 +1006,27 @@ local function run()
     connect(function() return gui.Destroying end,cleanup)
     if thirdSea[PLACE] and workspace then
         trackingFrames = connect(function() return game:GetService("RunService").PreRender end,onFrame)
+    end
+    local graphicsStarted = false
+    local function startGraphics()
+        if graphicsStarted then
+            if suspendGraphics then pcall(suspendGraphics,false) end
+            return
+        end
+        graphicsStarted = true
+        if not thirdSea[PLACE] or not workspace then
+            graphicsBtn.Text = "Giảm đồ họa khi vào Sea 3"
+            return
+        end
         local ok, release, suspend = pcall(function()
             return lowGraphics(workspace,Light,game:GetService("RunService").Heartbeat,graphicsBtn)
         end)
         if ok then releaseGraphics,suspendGraphics = release,suspend else graphicsBtn.Text = "Đồ họa gốc · Chưa thể giảm" end
-    else
-        graphicsBtn.Text = "Giảm đồ họa khi vào Sea 3"
     end
+    if not pendingSince then startGraphics() else graphicsBtn.Text = "Chờ Blox Fruits tải xong" end
 
     local function report(s)
+        if loadReason(me) or transfer or not alive() then return end
         local body = Http:JSONEncode(payload(s,DateTime.now():ToIsoDate()))
         local code, result = requestOnce({
             Url=webhook,Method="POST",Headers={["Content-Type"]="application/json"},Body=body,
@@ -1016,30 +1078,44 @@ local function run()
         saveCache("failed")
         after(delay,display[reason] or "Thử lại")
     end
-    local function hop()
+    local function hop(rescue)
+        if rescue then
+            if not canLeave(os.clock(),true) then return end
+            recoveryLookups = recoveryLookups+1
+        end
         local id, why, retry, used, size, pageKey = findTarget()
         if not alive() or transfer then return end
+        if rescue and not canLeave(os.clock(),true) then return end
         if not id then
             lastAction = os.clock()+retry
             after(retry,why)
             return
         end
-        if os.clock() < nextHopAt() or not canLeave(os.clock()) then after(3,"Chờ game ổn định") return end
-        -- Kiểm tra pha lại khi HTTP trả về, tránh bỏ qua trăng vừa lên.
-        local s = snapshot()
-        if watchDusk(s,os.clock()) then return end
-        if s.full and s.populationReady and not sentHere and sendAttempts<3 then after(4,"Xác minh lại") return end
+        if os.clock() < nextHopAt() or not canLeave(os.clock(),rescue) then after(3,"Chờ game ổn định") return end
+        -- Khi đang tải không đọc đồng hồ, pha trăng hoặc gọi RemoteFunction của game.
+        local s
+        if not rescue then
+            s = snapshot()
+            if watchDusk(s,os.clock()) then return end
+            if s.full and s.populationReady and not sentHere and sendAttempts<3 then after(4,"Xác minh lại") return end
+        end
         -- Dùng cách chọn server của v16 (fn26) khi có. Chỉ một đích và một lệnh mỗi lượt.
-        local browser = Storage:FindFirstChild("__ServerBrowser")
+        local browser = not rescue and Storage:FindFirstChild("__ServerBrowser")
         local useBrowser = not preferTeleport and browser and browser:IsA("RemoteFunction")
         local attempt = {id=id,method=useBrowser and "Browser" or "Teleport",
             deadline=os.clock()+hopTimeout,limit=os.clock()+75,started=false}
         activeHop = attempt
         pace.lastHop = os.time()
         pace.destination, pace.source = id, pageKey
-        recordEvening(s,pace.lastHop)
+        pace.recovery = rescue == true
+        if s then recordEvening(s,pace.lastHop) end
         saveCache("hop")
-        if os.clock() < nextHopAt() or not canLeave(os.clock()) then activeHop=nil return end
+        if os.clock() < nextHopAt() or not canLeave(os.clock(),rescue) then
+            activeHop = nil
+            if not transfer then saveCache("cancelled") end
+            return
+        end
+        if rescue then recoveryAllowed=false end
         lastAttemptAt = os.clock()
         lastAction = lastAttemptAt+gap
         message = "Chờ chuyển server"
@@ -1118,7 +1194,7 @@ local function run()
         local c = s.full == nil and amber or s.full and mint or violet
         local heading = s.full and not s.confirmNight and "Full Moon" or (s.day and "Ban ngày" or "Ban đêm").." · "..s.clock
         local sub = message ~= "" and message or s.clock .. "  ·  "..s.used.."/"..s.size
-        local note = "Scout 2.0  ·  "..s.note.."  ·  Tìm "..targetText
+        local note = "Scout 2.1  ·  "..s.note.."  ·  Tìm "..targetText
         if s.frozen then
             heading, note = "Giờ đứng · "..s.clock, "Kiểm tra script chỉnh giờ hoặc Fullbright"
         elseif s.day and s.dusk and s.dusk <= 900 then
@@ -1129,7 +1205,7 @@ local function run()
             note = string.format("Dự kiến còn %02d:%02d · 05:00 giờ game",math.floor(left/60),left%60)
         end
         if blockReason then
-            c, sub, note = red, blockReason, "Scout 2.0 · "..blockReason
+            c, sub, note = red, blockReason, "Scout 2.1 · "..blockReason
             if not webhook and blockReason == "Chưa điền WebhookUrl" then note = "Điền URL webhook của #api ở đầu file" end
         elseif transfer and not activeHop then
             c, sub, note = amber, message, hopNote
@@ -1181,12 +1257,67 @@ local function run()
     end
     local introUntil = os.clock()+2
     banner.Text = VERSION.."\n"..(blockReason or "Đã chạy · Chạm thanh trăng ở trên")
+    local readySince
+    local function waitingForGame(now)
+        local reason = loadReason(me)
+        if not reason and not pendingSince then return false end
+        if not pendingSince then
+            -- Cờ có thể xuất hiện trễ sau lần đo đầu. Không đổi server vì respawn về sau.
+            if now-started > 15 then recoveryAllowed = false end
+            pendingSince = now
+            confirmedAt = nil
+            if suspendGraphics then pcall(suspendGraphics,true) end
+        end
+        if reason then
+            readySince = nil
+        else
+            readySince = readySince or now
+            if not busy and now-readySince >= math.clamp(tonumber(Settings.StartDelay) or 2,0,30) then
+                pendingSince, readySince, recoveryAllowed = nil, nil, false
+                started, confirmedAt = now,nil
+                after(scanTime,"")
+                startGraphics()
+                notify("Blox Fruits đã tải · Tiếp tục dò")
+                return false
+            end
+        end
+        stage = "S02"
+        banner.Visible = false
+        local elapsed = math.floor(now-pendingSince)
+        title.Text = "S02 · Tải Blox Fruits · "..elapsed.."s"
+        detail.Text = reason or "Đang xác nhận game đã sẵn sàng"
+        nextBtn.BackgroundColor3 = muted
+        lamp.BackgroundColor3 = amber
+        if blockReason then status.Text = blockReason
+        elseif paused then status.Text = "Đã tạm dừng"
+        elseif busy then status.Text = message
+        elseif not reason then status.Text = "Chờ ổn định…"
+        elseif not recoveryAllowed or recoveryLookups>=3 then
+            status.Text = elapsed >= 120 and "Tải quá lâu · thử vào lại" or detail.Text
+        else
+            local retryAt = math.max(pendingSince+recoveryDelay,nextHopAt())
+            if now<retryAt then
+                status.Text = "Thử đổi sau "..math.ceil(retryAt-now).."s"
+            elseif canLeave(now,true) then
+                launch("Tìm server dự phòng",function() hop(true) end)
+            else
+                status.Text = "Chờ Roblox ổn định"
+            end
+        end
+        return true
+    end
     while alive() do
         if transfer then
             -- DataModel cũ có thể bị dỡ từng phần. Chỉ cập nhật dòng trạng thái.
-            status.Text = message
-            detail.Text = hopNote
+            local elapsed = math.floor(os.clock()-transferSince)
+            stage = "S11"
+            banner.Visible = false
+            title.Text = "S11 · Chuyển server · "..elapsed.."s"
+            status.Text = elapsed >= 75 and "Roblox chưa phản hồi" or message
+            detail.Text = elapsed >= 75 and "Chưa có báo lỗi · Không gửi lệnh chồng" or hopNote
             task.wait(1)
+        elseif waitingForGame(os.clock()) then
+            task.wait(0.5)
         else
             stage = "S08"
             local now, s = os.clock(), snapshot()
