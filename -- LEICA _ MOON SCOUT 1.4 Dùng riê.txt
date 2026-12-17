@@ -1,0 +1,660 @@
+﻿-- LEICA  /  MOON SCOUT 1.4     Dùng riêng trên máy dò ở Third Sea.
+-- Chạy lại file này sau mỗi lần vào server (autoexec trên máy dò).
+-- Chỉ lưu URL webhook trên máy riêng. Tuyệt đối không đăng bản đã điền URL lên GitHub.
+local Settings = {
+    WebhookUrl = "https://discord.com/api/webhooks/1583121862832160959/2zOiKK79PmcnPb9UccI5B9OwR7RFjXihtycMUDKDhEKLRhBvbP3haWWZuvSXrEGOkAZ-", -- Riêng tư. Không chia sẻ file này.
+    ScanSeconds = 12,      -- Chờ server tải và xác nhận pha trăng trước khi chuyển.
+    HopTimeout = 12,       -- Thời gian chờ tín hiệu đầu tiên. Khi đã có tín hiệu, chờ lâu hơn.
+    HoldSeconds = 8,      -- Sau khi báo thành công, chờ tổ đội vào rồi mới tìm tiếp.
+    MinFreeSlots = 3,      -- Main + hai Helper. Đổi thành 1 cho Solo.
+    TopOffset = 9,         -- Khoảng cách với mép trên vùng an toàn.
+}
+
+
+-- Bảng báo trạng thái xuất hiện khi PlayerGui sẵn sàng, trước các thao tác mạng.
+local VERSION = "Leica Scout 1.4"
+local stage, gui, banner, cleanup = "S01", nil, nil, nil
+local function notify(text)
+    pcall(function()
+        game:GetService("StarterGui"):SetCore("SendNotification",{
+            Title = VERSION, Text = text, Duration = 5
+        })
+    end)
+end
+local function reportStage(code, note)
+    stage = code
+    if banner then
+        banner.Text = VERSION.."  ·  "..code.."\n"..note
+        banner.Visible = true
+    end
+end
+
+local function mount(host)
+    local old = host:FindFirstChild("LeicaMoonScout")
+    gui = Instance.new("ScreenGui")
+    gui.Name = "LeicaMoonScout"
+    gui.DisplayOrder = 10000
+    gui.ResetOnSpawn = false
+    gui.Enabled = true
+    gui.Parent = host
+    banner = Instance.new("TextLabel")
+    banner.Name = "Startup"
+    banner.Size = UDim2.new(0,284,0,64)
+    banner.Position = UDim2.new(0.5,-142,0.5,-32)
+    banner.BackgroundColor3 = Color3.fromRGB(13,16,24)
+    banner.TextColor3 = Color3.fromRGB(199,241,229)
+    banner.BorderSizePixel = 0
+    banner.TextSize = 14
+    banner.TextWrapped = true
+    banner.ZIndex = 100
+    reportStage("S03","Đã mở giao diện · Đang tải game…")
+    banner.Parent = gui
+    if old and old ~= gui then old:Destroy() end
+    pcall(function()
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(0,22)
+        corner.Parent = banner
+    end)
+end
+
+local function startInterface()
+    local players = game:GetService("Players")
+    local deadline = os.clock()+30
+    while not players.LocalPlayer and os.clock() < deadline do task.wait(0.15) end
+    local player = players.LocalPlayer
+    if not player then return nil, "Chưa có LocalPlayer" end
+    stage = "S02"
+    local host = player:WaitForChild("PlayerGui",30)
+    if not host then return nil, "Chưa có PlayerGui" end
+    mount(host)
+    local since, repairs = os.clock(), 0
+    while true do
+        -- Khi vào game, PlayerGui ban đầu có thể bị thay trước khung hình đầu.
+        local current = player:WaitForChild("PlayerGui",5)
+        if not current then return nil, "Đang thiếu PlayerGui" end
+        if current ~= host or gui.Parent ~= current or banner.Parent ~= gui then
+            local other = current:FindFirstChild("LeicaMoonScout")
+            if other and other ~= gui then return false end -- Phiên mới đã thay phiên cũ.
+            if repairs >= 3 then return nil, "PlayerGui thay đổi nhiều lần" end
+            repairs = repairs+1
+            if current ~= host and gui.Parent then gui:Destroy() end
+            host = current
+            mount(host)
+        end
+        if game:IsLoaded() then break end
+        local elapsed = math.floor(os.clock()-since)
+        if elapsed >= 90 then return nil, "Đã chờ game tải 90 giây" end
+        reportStage("S03","Đang tải game · "..elapsed.."s")
+        task.wait(0.5)
+    end
+    return player, host, players
+end
+
+local function run()
+    local me, host, Players = startInterface()
+    if me == false then return end
+    if not me then return host end
+    reportStage("S04","Đang kiểm tra cài đặt…")
+    local Light = game:GetService("Lighting")
+    local Http = game:GetService("HttpService")
+    local Teleport = game:GetService("TeleportService")
+    local Storage = game:GetService("ReplicatedStorage")
+    local Tween = game:GetService("TweenService")
+    local env = {}
+    if type(getgenv) == "function" then
+        local ok, value = pcall(getgenv)
+        if ok and type(value) == "table" then env = value end
+    end
+    local send = request
+    if type(send) ~= "function" then send = http_request end
+    if type(send) ~= "function" and type(syn) == "table" then
+        pcall(function() send = syn.request end)
+    end
+    local topOffset = math.clamp(tonumber(Settings.TopOffset) or 9,0,80)
+    -- Dùng cùng danh sách ThirdSeaPlaceIds với KaitunV4.lua. Không chuyển sang Place khác.
+    local thirdSea = {[7449423635]=true, [100117331123089]=true}
+    local PLACE = game.PlaceId
+    local placeText = string.format("%.0f",PLACE)
+    local job = tostring(game.JobId or ""):lower()
+    local scanTime = math.clamp(tonumber(Settings.ScanSeconds) or 12, 8, 300)
+    local hopTimeout = math.clamp(tonumber(Settings.HopTimeout) or 12, 8, 45)
+    local holdTime = math.clamp(tonumber(Settings.HoldSeconds) or 45, 10, 300)
+    local need = math.clamp(math.floor(tonumber(Settings.MinFreeSlots) or 3), 1, 12)
+    local function validId(id)
+        return type(id) == "string" and #id == 36
+            and id:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") ~= nil
+    end
+    local function webhookEndpoint(value)
+        if type(value) ~= "string" then return nil end
+        local base = value:match("^%s*([^%s?#]+)")
+        if not base then return nil end
+        base = base:gsub("/+$", ""):gsub("^https://discordapp%.com/", "https://discord.com/")
+        base = base:gsub("^https://discord%.com/api/v%d+/", "https://discord.com/api/")
+        local id, token = base:match("^https://discord%.com/api/webhooks/(%d+)/([%w_%.%-]+)$")
+        if not id or #id < 15 or #id > 20 or #token < 16 then return nil end
+        return base .. "?wait=true"
+    end
+    local webhook = webhookEndpoint(Settings.WebhookUrl) or webhookEndpoint(env.LeicaScoutWebhook)
+    local function gameTime(hour)
+        local t = math.floor(hour * 3600) % 86400
+        return string.format("%02d:%02d:%02d", math.floor(t / 3600), math.floor(t / 60) % 60, t % 60)
+    end
+
+    -- Cùng quy ước với v16 trong fn56, IsFullMoon và fn12. Ưu tiên MoonPhase khi có.
+    local function observe(hour, phase, texture)
+        if hour >= 5 and hour < 18 then return false, "Ban ngày" end
+        if type(phase) == "number" then
+            if phase == 5 then return true, "Pha 5" end
+            return false, "Pha " .. tostring(phase)
+        end
+        if texture:match("%f[%d]9709149431%f[%D]") then return true, "Ảnh trăng tròn" end
+        if texture:match("%f[%d]9709149052%f[%D]") then return false, "Trăng tròn tối sau" end
+        return nil, "Chưa có dữ liệu pha"
+    end
+    -- Đo số giây game trôi qua mỗi giây thực. Chỉ dự báo đến mốc 05:00 của v16
+    -- khi đã quan sát đồng hồ tiến đều. Không giả định tốc độ giờ game cố định.
+    local clockStart, clockLast
+    local function estimateEnd(hour, now, full)
+        if not full then
+            clockStart, clockLast = nil, nil
+            return nil
+        end
+        local gameSeconds = ((hour-18)%24)*3600
+        if not clockLast or gameSeconds < clockLast.value or now-clockLast.at > 5
+            or gameSeconds-clockLast.value > 600 then
+            clockLast = {at=now,value=gameSeconds}
+            clockStart = nil
+            return nil
+        end
+        if gameSeconds > clockLast.value then
+            clockLast = {at=now,value=gameSeconds}
+            clockStart = clockStart or clockLast
+        end
+        if not clockStart or clockLast.at-clockStart.at < 3 or now-clockLast.at > 2 then return nil end
+        local rate = (clockLast.value-clockStart.value)/(clockLast.at-clockStart.at)
+        local left = (11*3600-gameSeconds)/rate - (now-clockLast.at)
+        if left >= 1 and left <= 3600 then return os.time()+math.floor(left+0.5) end
+        return nil
+    end
+    local function snapshot()
+        local sky = Light:FindFirstChildOfClass("Sky")
+        local hour = Light.ClockTime
+        local full, note = observe(hour, tonumber(Light:GetAttribute("MoonPhase")), sky and sky.MoonTextureId or "")
+        local used, size = #Players:GetPlayers(), Players.MaxPlayers
+        return {full = full, note = note, clock = gameTime(hour), used = used, size = size,
+            endsAt = estimateEnd(hour,os.clock(),full),
+            room = used > 0 and size - used >= need}
+    end
+    local function payload(s, stamp)
+        local data = {allowed_mentions = {parse = {}}, embeds = {{
+            title = "Full Moon", color = 5895618, timestamp = stamp,
+            fields = {
+                {name = "Server Time", value = s.clock, inline = true},
+                {name = "Players In Server", value = string.format("%d/%d", s.used, s.size), inline = true},
+                {name = "Place ID", value = placeText, inline = true},
+                {name = "Job ID", value = job},
+            },
+            footer = {text = "Leica  /  Moon Scout"},
+        }}}
+        if s.endsAt then
+            table.insert(data.embeds[1].fields, {name="Estimated End",
+                value=string.format("<t:%d:T> · <t:%d:R>",s.endsAt,s.endsAt)})
+        end
+        return data
+    end
+
+    -- UI trong PlayerGui, không dùng ảnh bên ngoài. Chạm thanh trên để thu gọn.
+    reportStage("S05","Đang tạo giao diện…")
+    local rgb = Color3.fromRGB
+    local white, muted, mint = rgb(246,248,253), rgb(169,179,198), rgb(99,241,191)
+    local violet, amber, red = rgb(178,159,255), rgb(255,198,99), rgb(255,123,127)
+    local ink, surface = rgb(9,10,14), rgb(26,28,36)
+    local function create(class, parent, props, radius)
+        local o = Instance.new(class)
+        for k, v in pairs(props) do o[k] = v end
+        if radius then
+            local corner = Instance.new("UICorner")
+            corner.CornerRadius = UDim.new(0, radius)
+            corner.Parent = o
+        end
+        o.Parent = parent
+        return o
+    end
+    local box = UDim2.fromOffset
+    pcall(function() gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling end)
+    local island = create("Frame",gui,{Name="Island",AnchorPoint=Vector2.new(0.5,0),
+        Position=UDim2.new(0.5,0,0,topOffset),Size=box(286,56),
+        BackgroundColor3=ink,BorderSizePixel=0,ClipsDescendants=true},27)
+    local scale = create("UIScale",island,{Scale=1})
+    local border = create("UIStroke",island,{Thickness=1,Color=violet,Transparency=0.67})
+    local function label(parent, text, x,y,w,h,font,size,color,align)
+        return create("TextLabel",parent,{BackgroundTransparency=1,Position=box(x,y),Size=box(w,h),
+            Text=text,Font=font,TextSize=size,TextColor3=color,TextXAlignment=align or Enum.TextXAlignment.Left,
+            TextTruncate=Enum.TextTruncate.AtEnd})
+    end
+    local bold, reg, mono = Enum.Font.SourceSansBold, Enum.Font.SourceSans, Enum.Font.Code
+    pcall(function() bold, reg = Enum.Font.GothamBold, Enum.Font.Gotham end)
+    local header = create("TextButton",island,{Name="Toggle",Size=UDim2.new(1,0,0,56),
+        BackgroundTransparency=1,AutoButtonColor=false,Text=""})
+    local disc = create("Frame",header,{Position=box(17,15),Size=box(26,26),BackgroundColor3=violet,BorderSizePixel=0},20)
+    local shade = create("Frame",disc,{Position=box(8,-3),Size=box(23,23),BackgroundColor3=ink,BorderSizePixel=0},20)
+    local title = label(header,"Leica · Moon Scout",55,8,202,21,bold,15,white)
+    local status = label(header,"Khởi động…",55,29,205,18,reg,12,muted)
+    local lamp = create("Frame",header,{Position=UDim2.new(1,-23,0,24),Size=box(8,8),BackgroundColor3=violet,BorderSizePixel=0},6)
+    local pulse
+    pcall(function()
+        pulse = Tween:Create(lamp,TweenInfo.new(1.15,Enum.EasingStyle.Sine,Enum.EasingDirection.InOut,-1,true),
+            {BackgroundTransparency=0.64})
+        pulse:Play()
+    end)
+    local body = create("Frame",island,{Position=box(0,56),Size=box(352,158),BackgroundTransparency=1})
+    local track = create("Frame",body,{Position=box(18,0),Size=box(316,3),BorderSizePixel=0,BackgroundColor3=surface},2)
+    local bar = create("Frame",track,{Size=UDim2.fromScale(0,1),BorderSizePixel=0,BackgroundColor3=violet},2)
+    label(body,"GIỜ SERVER",19,12,114,15,bold,10,muted)
+    label(body,"NGƯỜI CHƠI",144,12,100,15,bold,10,muted)
+    label(body,"ĐÃ DÒ",268,12,68,15,bold,10,muted)
+    local clockLabel = label(body,"--:--:--",18,29,121,23,mono,19,white)
+    local countLabel = label(body,"--/--",145,29,105,23,mono,19,white)
+    local visitedLabel = label(body,"0",268,29,68,23,mono,19,white)
+    local detail = label(body,"",19,56,316,19,reg,12,muted)
+    label(body,job,19,77,316,18,mono,13,muted)
+    local function control(txt,x,color,fg)
+        return create("TextButton",body,{Text=txt,Position=box(x,105),Size=box(153,37),
+            BackgroundColor3=color,TextColor3=fg,Font=bold,TextSize=13,BorderSizePixel=0},16)
+    end
+    local pauseBtn = control("Tạm dừng",18,surface,white)
+    local nextBtn = control("Đổi server",181,violet,ink)
+    local expanded, resize = false, nil
+    local function expand(on)
+        expanded = on
+        local size = on and box(352,214) or box(286,56)
+        local animated = pcall(function()
+            if resize then resize:Cancel() end
+            resize = Tween:Create(island,TweenInfo.new(0.28,Enum.EasingStyle.Quart,Enum.EasingDirection.Out),{Size=size})
+            resize:Play()
+        end)
+        if not animated then island.Size = size end
+    end
+    header.Activated:Connect(function() expand(not expanded) end)
+    local running = true
+    local function alive() return running and gui.Parent == host and Players.LocalPlayer == me end
+    local blockReason
+    if not thirdSea[PLACE] then blockReason = "Cần vào Sea 3 · "..placeText
+    elseif not validId(job) or game.PrivateServerId ~= "" then blockReason = "Cần server công khai"
+    elseif not webhook then blockReason = "Chưa điền WebhookUrl"
+    elseif type(send) ~= "function" then blockReason = "Thiếu request / http_request" end
+
+    -- Lưu tối đa một tập nhỏ các Job ID theo tài khoản. Không lưu webhook.
+    local cacheName = "LeicaScout_" .. tostring(me.UserId)
+    local cachePath = "Leica/" .. cacheName .. ".json"
+    local memory = {seen={}, sent={}}
+    local function loadCache()
+        local ok, data = pcall(function() return Teleport:GetTeleportSetting(cacheName) end)
+        if not ok or type(data) ~= "string" then
+            ok, data = pcall(function() return readfile(cachePath) end)
+        end
+        if not ok or type(data) ~= "string" or #data > 48000 then return end
+        local parsed, saved = pcall(Http.JSONDecode,Http,data)
+        if not parsed or type(saved) ~= "table" then return end
+        for k, out in pairs(memory) do
+            local n = 0
+            if type(saved[k]) == "table" then
+                for id, at in pairs(saved[k]) do
+                    if validId(id) and type(at) == "number" and at <= os.time() and os.time()-at < 900 then
+                        out[id] = at
+                        n = n + 1
+                        if n >= 160 then break end
+                    end
+                end
+            end
+        end
+    end
+    local function saveCache()
+        local data = Http:JSONEncode(memory)
+        pcall(function() Teleport:SetTeleportSetting(cacheName,data) end)
+        pcall(function()
+            if not isfolder("Leica") then makefolder("Leica") end
+            writefile(cachePath,data)
+        end)
+    end
+    local function mark(id)
+        memory.seen[id] = os.time()
+        saveCache()
+    end
+    local function stopWorker(worker)
+        if type(worker) == "thread" and coroutine.status(worker) == "suspended" then
+            pcall(task.cancel,worker)
+        end
+    end
+    local function requestOnce(options)
+        -- Không in lỗi HTTP gốc vì một số môi trường ghi cả URL.
+        options.Timeout = 10
+        options.Redirect = false
+        local ok, response
+        if options.Method == "GET" then
+            -- Một số môi trường bỏ qua Timeout. Không để truy vấn danh sách giữ nút Đổi mãi.
+            local deadline = os.clock()+12
+            local worker = task.spawn(function() ok, response = pcall(send,options) end)
+            while ok == nil and alive() and os.clock() < deadline do task.wait(0.2) end
+            if ok == nil then stopWorker(worker) return 0,nil end
+        else
+            ok, response = pcall(send,options)
+        end
+        if not ok or type(response) ~= "table" then return 0,nil end
+        local code = tonumber(response.StatusCode) or 0
+        local body = response.Body
+        if type(body) ~= "string" or #body == 0 or #body > 1048576 then return code,nil end
+        local decoded, record = pcall(Http.JSONDecode,Http,body)
+        return code, decoded and type(record) == "table" and record or nil
+    end
+    local function retryDelay(data, fallback)
+        local n = data and tonumber(data.retry_after)
+        if n and n > 0 and n < math.huge then return math.max(fallback,math.ceil(n)+1) end
+        return fallback
+    end
+    -- Lỗi khi chuyển không được tính là đã vào server. Cho phép thử lại sau 2 phút.
+    local rejected = {}
+    local function chooseServer(rows, now)
+        for id, untilAt in pairs(rejected) do
+            if now >= untilAt then rejected[id] = nil end
+        end
+        local list = {}
+        for _, item in ipairs(rows) do
+            if type(item) == "table" and validId(item.id) then
+                local id, used, size = item.id:lower(), item.playing, item.maxPlayers
+                local recent = memory.seen[id] and now-memory.seen[id]<900
+                if id ~= job and not rejected[id] and not recent
+                    and type(used) == "number" and used > 0 and used%1 == 0 and type(size) == "number"
+                    and size%1 == 0 and size-used >= need+1 then
+                    table.insert(list,id)
+                end
+            end
+        end
+        if #list > 0 then return list[math.random(1,#list)] end
+        return nil
+    end
+    local cursor
+    local function findTarget()
+        local url = "https://games.roblox.com/v1/games/"..placeText.."/servers/Public?sortOrder=Asc&excludeFullGames=true&limit=100"
+        if cursor then url = url .. "&cursor=" .. Http:UrlEncode(cursor) end
+        local code, data = requestOnce({Url=url,Method="GET",Headers={Accept="application/json"}})
+        if code ~= 200 or not data or type(data.data) ~= "table" then
+            if code == 400 then cursor = nil end
+            local errorText = "Danh sách · HTTP "..code
+            if code == 0 then errorText = "Lỗi mạng · danh sách"
+            elseif code == 200 then errorText = "Dữ liệu server lỗi" end
+            return nil, errorText, retryDelay(data,code == 429 and 45 or 20)
+        end
+        local nextPage = data.nextPageCursor
+        cursor = type(nextPage) == "string" and #nextPage > 0 and #nextPage < 1024 and nextPage or nil
+        return chooseServer(data.data,os.time()), "Chưa có đích mới", cursor and 8 or 20
+    end
+
+    local started = os.clock()
+    local due, span = started + scanTime, scanTime
+    local paused, busy, activeHop = false, false, nil
+    local confirmedAt, sendAfter = nil, 0
+    local sentHere, sendAttempts, hopFailures, visited = false, 0, 0, 0
+    local lastAction, message, hopNote = 0, "", ""
+    local function after(seconds, note)
+        span, due, message = seconds, os.clock() + seconds, note
+    end
+    reportStage("S06","Đang đọc lịch sử server…")
+    if not blockReason then
+        loadCache()
+        mark(job)
+        for _ in pairs(memory.seen) do visited = visited + 1 end
+        sentHere = memory.sent[job] ~= nil and os.time()-memory.sent[job] <= 180
+        if sentHere then after(scanTime, "Đã báo server này") end
+    else
+        expand(true)
+    end
+    local function controlsAvailable()
+        return alive() and not blockReason and not busy and not activeHop
+    end
+    pauseBtn.Activated:Connect(function()
+        if not controlsAvailable() then return end
+        paused = not paused
+        confirmedAt = nil
+        pauseBtn.Text = paused and "Tiếp tục" or "Tạm dừng"
+        if not paused then after(math.max(5, due-os.clock()),message) end
+    end)
+    nextBtn.Activated:Connect(function()
+        if not controlsAvailable() or paused or os.clock() < lastAction then return end
+        due = os.clock()
+    end)
+    reportStage("S07","Đang kết nối sự kiện…")
+    local connections = {}
+    local function connect(readSignal, callback)
+        local ok, connection = pcall(function() return readSignal():Connect(callback) end)
+        if ok and connection then table.insert(connections,connection) end
+    end
+    cleanup = function()
+        if not running then return end
+        running = false
+        for _, connection in ipairs(connections) do pcall(function() connection:Disconnect() end) end
+        if pulse then pcall(function() pulse:Cancel() end) end
+        if resize then pcall(function() resize:Cancel() end) end
+    end
+    connect(function() return Teleport.TeleportInitFailed end, function(player,result,_,place,options)
+        local attempt = activeHop
+        if not attempt or player ~= me or (place and place ~= 0 and place ~= PLACE) then return end
+        if options then
+            local ok, target = pcall(function() return options.ServerInstanceId end)
+            if ok and type(target) == "string" and target ~= "" and target:lower() ~= attempt.id then return end
+        end
+        attempt.failure = typeof(result) == "EnumItem" and result.Name or "Failure"
+    end)
+    connect(function() return me.OnTeleport end, function(state,place)
+        local attempt = activeHop
+        if not attempt or (place and place ~= 0 and place ~= PLACE) then return end
+        if state == Enum.TeleportState.Failed then
+            attempt.failure = attempt.failure or "Failure"
+            return
+        end
+        if attempt.failure then return end
+        local loading = state == Enum.TeleportState.InProgress
+        attempt.started = true
+        attempt.deadline = math.min(attempt.limit,math.max(attempt.deadline,os.clock()+(loading and 55 or 35)))
+        message = loading and "Đang vào server" or "Roblox đang kết nối"
+    end)
+    connect(function() return gui.Destroying end,cleanup)
+
+    local function report(s)
+        local body = Http:JSONEncode(payload(s,DateTime.now():ToIsoDate()))
+        local code, result = requestOnce({
+            Url=webhook,Method="POST",Headers={["Content-Type"]="application/json"},Body=body,
+        })
+        if not alive() then return end
+        if (code == 200 and result and result.id) or code == 204 then
+            memory.sent[job] = os.time()
+            sentHere = true
+            saveCache()
+            after(holdTime, "Đã gửi Discord")
+        elseif code >= 400 and code < 500 and code ~= 429 and code ~= 408 then
+            blockReason = "Webhook · HTTP "..code
+            expand(true)
+        else
+            sendAttempts = sendAttempts + 1
+            local seconds = retryDelay(result, code == 429 and 30 or math.min(60, 6 * 2^(sendAttempts-1)))
+            local why = code == 0 and "Lỗi mạng" or "Webhook · "..code
+            sendAfter = os.clock()+seconds
+            after(seconds, why)
+        end
+    end
+    local preferTeleport = false
+    local function retryHop(attempt, reason)
+        rejected[attempt.id] = os.time()+120
+        hopFailures = hopFailures + 1
+        local delay = math.min(45,4*2^math.min(4,hopFailures-1))
+        local display = {
+            NoSignal="Chưa có phản hồi", Timeout="Kết nối quá lâu", Failure="Chuyển thất bại",
+            GameFull="Server đã đầy", GameEnded="Server đã đóng", GameNotFound="Mất server",
+            Flooded="Roblox giới hạn", IsTeleporting="Đang chuyển", Unauthorized="Không có quyền",
+            CallError="Lỗi gọi chuyển", Declined="Server từ chối",
+        }
+        if reason == "Flooded" or reason == "Unauthorized" then delay = math.max(60,delay) end
+        if reason == "IsTeleporting" then delay = math.max(30,delay) end
+        if reason == "NoSignal" or reason == "CallError" then
+            preferTeleport = attempt.method == "Browser"
+        end
+        hopNote = string.format("%s · %s · lần %d",attempt.method,reason,hopFailures)
+        warn(string.format(VERSION.." | %s | place=%s | đích=%s | thử lại sau %ds",
+            hopNote,placeText,attempt.id:sub(1,8),delay))
+        lastAction = os.clock()+delay
+        after(delay,display[reason] or "Thử lại")
+    end
+    local function hop()
+        local id, why, retry = findTarget()
+        if not alive() then return end
+        lastAction = os.clock()+retry
+        if not id then after(retry,why) return end
+        -- Kiểm tra pha lại khi HTTP trả về, tránh bỏ qua trăng vừa lên.
+        local s = snapshot()
+        if s.full and s.room and not sentHere then after(4,"Xác minh lại") return end
+        -- Dùng cách chọn server của v16 (fn26) khi có. Chỉ một đích và một lệnh mỗi lượt.
+        local browser = Storage:FindFirstChild("__ServerBrowser")
+        local useBrowser = not preferTeleport and browser and browser:IsA("RemoteFunction")
+        local attempt = {id=id,method=useBrowser and "Browser" or "Teleport",
+            deadline=os.clock()+hopTimeout,limit=os.clock()+75,started=false}
+        activeHop = attempt
+        message = "Chờ chuyển server"
+        hopNote = attempt.method.." · "..id:sub(1,8)
+        -- pcall thành công chỉ cho biết lệnh đã được gọi. Xác nhận qua sự kiện của Roblox.
+        local worker = task.spawn(function()
+            local ok, result = pcall(function()
+                if useBrowser then return browser:InvokeServer("teleport",id) end
+                return Teleport:TeleportToPlaceInstance(PLACE,id,me)
+            end)
+            if activeHop ~= attempt or attempt.started or attempt.failure or not alive() then return end
+            if not ok then attempt.failure = "CallError"
+            elseif result == false then attempt.failure = "Declined" end
+        end)
+        while alive() and not attempt.failure and os.clock() < attempt.deadline do task.wait(0.2) end
+        if attempt.failure == "Failure" and alive() then
+            -- TeleportInitFailed có thể mang mã chi tiết ngay sau OnTeleport.Failed.
+            task.wait(0.3)
+        end
+        activeHop = nil
+        stopWorker(worker)
+        if not alive() or game.JobId:lower() ~= job then return end
+        local reason = attempt.failure or (attempt.started and "Timeout" or "NoSignal")
+        retryHop(attempt,reason)
+    end
+    local function launch(text, action)
+        busy, message = true, text
+        task.spawn(function()
+            local ok = pcall(action)
+            busy = false
+            if alive() and not ok then
+                activeHop = nil
+                hopNote = "Lỗi ở bước "..text
+            warn(VERSION.." | "..hopNote)
+                lastAction = os.clock()+15
+                sendAfter = lastAction
+                after(15,"Thử lại")
+            end
+        end)
+    end
+    local function step(s, now)
+        if s.full and s.room then
+            confirmedAt = confirmedAt or now
+        else
+            confirmedAt = nil
+        end
+        if paused or busy or blockReason then return end
+        if confirmedAt and not sentHere then
+            if now >= math.max(confirmedAt+2, started+6, sendAfter) then
+                launch("Đang gửi Discord", function() report(s) end)
+            end
+            return
+        end
+        if now >= due and now >= lastAction then launch("Tìm server trống",hop) end
+    end
+    local function draw(s, now)
+        local remaining = math.max(0,math.ceil(due-now))
+        local c = s.full == nil and amber or s.full and mint or violet
+        local heading = s.full == nil and "Chưa rõ pha trăng" or s.full and "Full Moon" or "Không có Full Moon"
+        local sub = message ~= "" and message or s.clock .. "  ·  "..s.used.."/"..s.size
+        local note = "Scout 1.4  ·  "..s.note.."  ·  Cần "..need.." chỗ"
+        if s.endsAt then
+            local left = math.max(0,s.endsAt-os.time())
+            note = string.format("Dự kiến còn %02d:%02d · 05:00 giờ game",math.floor(left/60),left%60)
+        end
+        if blockReason then
+            c, sub, note = red, blockReason, "Scout 1.4 · "..blockReason
+            if not webhook and blockReason == "Chưa điền WebhookUrl" then note = "Điền URL webhook của #api ở đầu file" end
+        elseif paused then
+            c, sub = amber, "Đã tạm dừng"
+        elseif busy then
+            sub = message
+            if activeHop then
+                sub = sub .. " · "..math.max(0,math.ceil(activeHop.deadline-now)).."s"
+                note = hopNote
+            end
+        elseif confirmedAt and not sentHere and now >= sendAfter then
+            sub = "Đang xác nhận pha trăng…"
+        else
+            if s.full and not s.room and not sentHere then sub = "Thiếu chỗ trống" end
+            sub = sub .. "  ·  "..remaining.."s"
+            if confirmedAt and not sentHere then note = "Chờ gửi lại Discord"
+            elseif hopNote ~= "" then note = hopNote end
+        end
+        title.Text, status.Text, detail.Text = heading, sub, note
+        clockLabel.Text, countLabel.Text, visitedLabel.Text = s.clock, s.used.." / "..s.size, tostring(visited)
+        disc.BackgroundColor3, lamp.BackgroundColor3, border.Color, bar.BackgroundColor3 = c,c,c,c
+        shade.Visible = s.full ~= true
+        local pct = (busy or blockReason) and 1 or math.clamp(1-(due-now)/math.max(span,1),0,1)
+        bar.Size = UDim2.fromScale(pct,1)
+        pauseBtn.TextColor3 = controlsAvailable() and white or muted
+        nextBtn.BackgroundColor3 = controlsAvailable() and not paused and now >= lastAction and violet or muted
+        local view = gui.AbsoluteSize
+        if view and view.X > 0 and view.Y > 0 then
+            scale.Scale = math.clamp(math.min((view.X-16)/352,(view.Y-topOffset-8)/214),0.5,1)
+        end
+    end
+    local introUntil = os.clock()+2
+    banner.Text = VERSION.."\n"..(blockReason or "Đã chạy · Chạm thanh trăng ở trên")
+    while alive() do
+        stage = "S08"
+        local now, s = os.clock(), snapshot()
+        stage = "S09"
+        draw(s,now)
+        banner.Visible = now < introUntil
+        stage = "S10"
+        step(s,now)
+        task.wait(0.33)
+    end
+    cleanup()
+    if gui.Parent then gui:Destroy() end
+
+end
+
+local function launchScout()
+    local ok, err = pcall(run)
+    if cleanup then pcall(cleanup) end
+    if ok and not err then return end
+    -- Không in lỗi thô. Một số thư viện HTTP chèn cả địa chỉ riêng vào lỗi.
+    local reason = err
+    if not ok then
+        local line = tostring(err):match(":(%d+):")
+        reason = "Lỗi khởi động hoặc cập nhật"
+        if line then reason = reason.." · dòng "..line end
+    end
+    pcall(warn,VERSION.." · "..stage.." · "..reason)
+    local displayed = pcall(function()
+        assert(gui and gui.Parent and banner and banner.Parent)
+        reportStage(stage,reason)
+        banner.TextColor3 = Color3.fromRGB(255,186,162)
+    end)
+    if not displayed then notify(stage.." · "..reason) end
+end
+
+pcall(print,VERSION.." · S01 · Khởi động")
+notify("S01 · Đã nhận lệnh chạy Scout")
+-- Không giữ luồng gọi file trong vòng lặp của giao diện.
+if task and type(task.spawn) == "function" then
+    task.spawn(launchScout)
+else
+    launchScout()
+end
