@@ -4,7 +4,7 @@
 local Settings = {
     ReportMirage = true,   -- Báo đảo khi thấy mô hình đã tải, độc lập với pha trăng.
     ReportBoss = true,     -- Chỉ báo ba Boss có tên khớp, còn sống trong cảnh.
-    WebhookUrl = "",       -- Webhook gửi vào #api. Có thể cấp qua getgenv().LeicaScoutWebhook.
+    WebhookUrl = "https://discord.com/api/webhooks/1583121862832160959/2zOiKK79PmcnPb9UccI5B9OwR7RFjXihtycMUDKDhEKLRhBvbP3haWWZuvSXrEGOkAZ-",       -- Webhook gửi vào #api. Có thể cấp qua getgenv().LeicaScoutWebhook.
     ScanSeconds = 8,       -- Thời gian dò tối thiểu sau khi tải xong, tính trong khoảng nghỉ giữa 2 lượt.
     HopTimeout = 12,       -- Thời gian chờ tín hiệu đầu tiên. Khi đã có tín hiệu, chờ lâu hơn.
     HoldSeconds = 45,      -- Sau khi báo thành công, chờ tổ đội vào rồi mới tìm tiếp.
