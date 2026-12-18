@@ -1,11 +1,13 @@
--- LEICA  /  MOON SCOUT 2.1     Dùng riêng trên máy dò ở Third Sea.
+-- LEICA  /  MOON SCOUT 2.2     Dùng riêng trên máy dò ở Third Sea.
 -- Đặt một bản trong Auto Execute. File tự chờ game tải xong ở mỗi lần vào server.
 -- Chỉ lưu URL webhook trên máy riêng. Tuyệt đối không đăng bản đã điền URL lên GitHub.
 local Settings = {
-    WebhookUrl = "https://discord.com/api/webhooks/1583121862832160959/2zOiKK79PmcnPb9UccI5B9OwR7RFjXihtycMUDKDhEKLRhBvbP3haWWZuvSXrEGOkAZ-", -- Riêng tư. Không chia sẻ file này.
+    ReportMirage = true,   -- Báo đảo khi thấy mô hình đã tải, độc lập với pha trăng.
+    ReportBoss = true,     -- Chỉ báo ba Boss có tên khớp, còn sống trong cảnh.
+    WebhookUrl = "",       -- Webhook gửi vào #api. Có thể cấp qua getgenv().LeicaScoutWebhook.
     ScanSeconds = 8,       -- Thời gian dò tối thiểu sau khi tải xong, tính trong khoảng nghỉ giữa 2 lượt.
     HopTimeout = 12,       -- Thời gian chờ tín hiệu đầu tiên. Khi đã có tín hiệu, chờ lâu hơn.
-    HoldSeconds = 8,      -- Sau khi báo thành công, chờ tổ đội vào rồi mới tìm tiếp.
+    HoldSeconds = 45,      -- Sau khi báo thành công, chờ tổ đội vào rồi mới tìm tiếp.
     TargetPlayers = {9, 10, 11}, -- Số người TRƯỚC khi Scout vào. Ưu tiên theo thứ tự trên mỗi trang.
     TopOffset = 9,         -- Khoảng cách với mép trên vùng an toàn.
     AutoExec = true,       -- Tự bắt đầu dò sau khi tải. false mở Scout ở trạng thái tạm dừng.
@@ -25,7 +27,7 @@ local Settings = {
 }
 
 
-local VERSION = "Leica Scout 2.1"
+local VERSION = "Leica Scout 2.2"
 local stage, gui, banner, cleanup = "S01", nil, nil, nil
 local function notify(text)
     pcall(function()
@@ -1167,6 +1169,93 @@ local function run()
             end
         end)
     end
+    -- BEGIN LEICA SIGHTINGS
+    -- Only positive observations from the loaded world. A missing model proves nothing.
+    local sightings = {nextScan=0, retryAt=0, attempts=0, seen={}, sent={}, text=""}
+    local function visibleEvents(world)
+        local rows = {}
+        local map = world:FindFirstChild("Map")
+        local island = map and map:FindFirstChild("MysticIsland")
+        if Settings.ReportMirage and island and island:IsA("Model") and island:FindFirstChildWhichIsA("BasePart",true) then
+            rows["Mirage Island"] = island
+        end
+        local enemies = Settings.ReportBoss and world:FindFirstChild("Enemies")
+        if enemies then
+            for _,name in ipairs({"Dough King","rip_indra True Form","Cake Prince"}) do
+                local model = enemies:FindFirstChild(name)
+                local humanoid = model and model:FindFirstChildOfClass("Humanoid")
+                if humanoid and humanoid.Health>0 and model:FindFirstChild("HumanoidRootPart") then
+                    rows[name] = model
+                end
+            end
+        end
+        return rows
+    end
+    local function eventPayload(s, stamp, names)
+        local data = {allowed_mentions={parse={}}, embeds={}}
+        for _,name in ipairs(names) do
+            local mirage = name=="Mirage Island"
+            local fields = {
+                {name=mirage and "Mirage Spawn" or "Boss Spawn",value="✅",inline=true},
+                {name="Server Time",value=s.clock,inline=true},
+                {name="Players In Server",value=string.format("%d/%d",s.used,s.size),inline=true},
+                {name="Place ID",value=placeText},
+                {name="Job ID",value=job},
+            }
+            if not mirage then table.insert(fields,2,{name="Boss Name",value=name,inline=true}) end
+            table.insert(data.embeds,{title=mirage and "Mirage Island" or "Boss",color=mirage and 4906677 or 13937752,
+                fields=fields, timestamp=stamp, footer={text="Leica  /  Scout 2.2"}})
+        end
+        return data
+    end
+    local function collectEvents(world, now)
+        local present, pending = visibleEvents(world), {}
+        local names = {}
+        for name,model in pairs(present) do
+            table.insert(names,name)
+            local last = sightings.seen[name]
+            if not last or last.model~=model then
+                sightings.seen[name]={model=model,first=now}
+            elseif now-last.first>=1 and now-(sightings.sent[name] or -math.huge)>=120 then
+                table.insert(pending,name)
+            end
+        end
+        for name in pairs(sightings.seen) do
+            if not present[name] then sightings.seen[name]=nil end
+        end
+        table.sort(pending)
+        table.sort(names)
+        sightings.text = table.concat(names," · ")
+        return pending
+    end
+    -- END LEICA SIGHTINGS
+    local function scanEvents(s,now)
+        if now<sightings.nextScan or now<sightings.retryAt or not s.populationReady then return false end
+        sightings.nextScan=now+1
+        local ok,names=pcall(collectEvents,workspace,now)
+        if not ok then sightings.text="Chưa đọc được cảnh" return false end
+        if #names==0 then return false end
+        local stamp=DateTime.now():ToIsoDate()
+        launch("Gửi "..names[1],function()
+            if paused or transfer or not alive() or loadReason(me) then return end
+            local body=Http:JSONEncode(eventPayload(s,stamp,names))
+            local code,result=requestOnce({Url=webhook,Method="POST",Headers={["Content-Type"]="application/json"},Body=body})
+            if transfer or not alive() then return end
+            if code==204 or (code==200 and result and result.id) then
+                for _,name in ipairs(names) do sightings.sent[name]=now end
+                sightings.attempts=0
+                sightings.retryAt=os.clock()+3
+                message="Đã gửi "..names[1]
+            else
+                sightings.attempts+=1
+                local delay=retryDelay(result,code==429 and 30 or 6*2^math.min(sightings.attempts-1,4))
+                sightings.retryAt=os.clock()+delay
+                if code==429 then sendAfter=math.max(sendAfter,sightings.retryAt) end
+                message="Báo cáo · HTTP "..tostring(code)
+            end
+        end)
+        return true
+    end
     local function step(s, now)
         -- Danh sách công khai chưa tính Scout. Khi đã vào, gửi đúng số người đo được,
         -- kể cả khi Scout vừa chiếm chỗ cuối. Main tự kiểm tra số chỗ cho cả nhóm.
@@ -1179,9 +1268,13 @@ local function run()
         if confirmedAt and not sentHere then
             if now >= math.max(confirmedAt+2, started+6, sendAfter) then
                 launch("Đang gửi Discord", function() report(s) end)
+                sightings.retryAt=math.max(sightings.retryAt,now+3)
+                return
             end
+            scanEvents(s,now)
             return
         end
+        if scanEvents(s,now) then return end
         if now >= due and now >= nextHopAt() then
             if watchDusk(s,now) then return end
             if not canLeave(now) then after(3,"Chờ game ổn định") return end
@@ -1194,7 +1287,7 @@ local function run()
         local c = s.full == nil and amber or s.full and mint or violet
         local heading = s.full and not s.confirmNight and "Full Moon" or (s.day and "Ban ngày" or "Ban đêm").." · "..s.clock
         local sub = message ~= "" and message or s.clock .. "  ·  "..s.used.."/"..s.size
-        local note = "Scout 2.1  ·  "..s.note.."  ·  Tìm "..targetText
+        local note = "Scout 2.2  ·  "..s.note.."  ·  Tìm "..targetText
         if s.frozen then
             heading, note = "Giờ đứng · "..s.clock, "Kiểm tra script chỉnh giờ hoặc Fullbright"
         elseif s.day and s.dusk and s.dusk <= 900 then
@@ -1205,7 +1298,7 @@ local function run()
             note = string.format("Dự kiến còn %02d:%02d · 05:00 giờ game",math.floor(left/60),left%60)
         end
         if blockReason then
-            c, sub, note = red, blockReason, "Scout 2.1 · "..blockReason
+            c, sub, note = red, blockReason, "Scout 2.2 · "..blockReason
             if not webhook and blockReason == "Chưa điền WebhookUrl" then note = "Điền URL webhook của #api ở đầu file" end
         elseif transfer and not activeHop then
             c, sub, note = amber, message, hopNote
@@ -1240,6 +1333,7 @@ local function run()
             if confirmedAt and not sentHere then note = "Chờ gửi lại Discord"
             elseif hopNote ~= "" then note = hopNote end
         end
+        if sightings.text~="" and not blockReason and not transfer and not paused then note=sightings.text end
         title.Text, status.Text, detail.Text = heading, sub, note
         clockLabel.Text, countLabel.Text, visitedLabel.Text = s.clock, s.used.." / "..s.size, tostring(visited)
         disc.BackgroundColor3, lamp.BackgroundColor3, border.Color, bar.BackgroundColor3 = c,c,c,c
