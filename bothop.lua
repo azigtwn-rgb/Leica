@@ -2,7 +2,7 @@
 -- Đặt một bản trong Auto Execute. File tự chờ game tải xong ở mỗi lần vào server.
 -- Chỉ lưu URL webhook trên máy riêng. Tuyệt đối không đăng bản đã điền URL lên GitHub.
 local Settings = {
-    ReportMirage = true,   -- Báo đảo khi thấy mô hình đã tải, độc lập với pha trăng.
+    ReportMirage = true,   -- Báo cảo khi thấy mô hình đã tải, độc lập với pha trăng.
     ReportBoss = true,     -- Chỉ báo ba Boss có tên khớp, còn sống trong cảnh.
     WebhookUrl = "https://discord.com/api/webhooks/1583121862832160959/2zOiKK79PmcnPb9UccI5B9OwR7RFjXihtycMUDKDhEKLRhBvbP3haWWZuvSXrEGOkAZ-",       -- Webhook gửi vào #api. Có thể cấp qua getgenv().LeicaScoutWebhook.
     ScanSeconds = 8,       -- Thời gian dò tối thiểu sau khi tải xong, tính trong khoảng nghỉ giữa 2 lượt.
